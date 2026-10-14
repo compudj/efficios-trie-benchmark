@@ -103,6 +103,7 @@ HDRS     := dcache.h seqcount.h dcache_lru.h dcache_lru_shrink.h dcache_bench_ra
 	check-pernode check-mark check-bucketlock check-bucketlock-tsan \
 	check-walk-holdoff check-scan check-sweep check-sweep-tsan check-mount check-mount-tsan \
 	check-lane check-lane-tsan check-lane-count check-lane-count-tsan \
+	check-walk-hold check-walk-hold-tsan \
 	check-filetype repro-samedir churn check-churn check-churn-evict \
 	check-seqlock-arms stress-seqlock-build \
 	check-deque check-deque-tsan \
@@ -975,6 +976,108 @@ check-lane-count:
 
 check-lane-count-tsan:
 	@$(MAKE) --no-print-directory check-lane-tsan LANE_EXTRA=-DDC_SB_LANE_COUNT
+
+# THE WALK WITHOUT rename_lock (-DDC_WALK_HOLD, on the count arm of the lane):
+# dc_dentry_path() as the kernel can make it once renames stop taking
+# rename_lock.  Sixteen notes on the stack; when they run out, mid-walk, an
+# array four times as large, which may not be had; after three passes that
+# renames got in the way of, or with no array, a hold of every move of every
+# super block (sb_lane_hold_all() in dcache_sb_lane.h) for one more pass.  The
+# counters of moves in flight are one set for every super block, and a move is
+# counted under the lane's lock too, so that the hold waits for it there.
+#
+#   repro_walk_hold.c  one interleaving at a time: the passes of a short walk,
+#     a deep one and a deep one with no array; a walk that a rename gets in the
+#     way of at every pass; the hold against renames of two super blocks, a
+#     rename under way, and one behind the lane's lock; a deep walk that two
+#     renames get in the way of.
+#   stress_walk_hold.c  two files that renames move as dcache_kunit's do, one
+#     22 dentries deep, walked by threads that stay a while on each dentry;
+#     renames in another super block; the lane raised now and then; the arrays
+#     taken away now and then.  Every path must be one that its file had.
+#
+# The builds with a rule taken out, which must FAIL, and the case of
+# repro_walk_hold that tells each:
+#   WALK_HOLD_MOVE_BLIND        hold-stops-moves  a move does not read the flag
+#                                                 of the hold
+#   WALK_HOLD_NO_WAIT           hold-waits-for-move  the hold waits for no move
+#   WALK_HOLD_LOCKED_UNCOUNTED  hold-waits-for-locked-move  a move behind the
+#                                                 lane's lock is not counted
+#   WALK_NO_HOLD                interrupted       a walk tries for ever
+#   WALK_DEEP_UNCHECKED         deep-two-renames  an array of notes is taken at
+#                                                 its word
+# Under moves: WALK_DEEP_UNCHECKED and WALK_HOLD_MOVE_BLIND fail the stress; the
+# others leave one move of each mover in a held walk at the most, and one
+# rename does not make a path that never was.  Last, check-lane on the count
+# arm with the hold compiled in: the lane is what it was.
+WALK_HOLD_DEFS := -DDC_MARK_GEN -DDC_SWEEP -DDC_MOUNT_LANE -DDC_SB_LANE_COUNT -DDC_WALK_HOLD
+WALK_HOLD_ARGS ?= 4 10 2
+WALK_HOLD_TSAN_ARGS ?= 4 20 2
+check-walk-hold: repro_walk_hold.c stress_walk_hold.c dcache_bucketlock.c dcache_sb_lane.h \
+		$(HDRS) | check-lib
+	@echo "== check-walk-hold: one interleaving at a time"
+	@set -e; $(CC) $(ASANFLAGS) $(WALK_HOLD_DEFS) -DDC_TEST_HOOKS $(HCPP) -o repro_walk_hold_asan \
+	  repro_walk_hold.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./repro_walk_hold_asan) || \
+	  { echo "$$out"; echo "check-walk-hold: FAIL (repro_walk_hold)"; exit 1; }; \
+	echo "$$out" | tail -1
+	@set -e; for arm in "WALK_HOLD_MOVE_BLIND:hold-stops-moves" \
+	    "WALK_HOLD_NO_WAIT:hold-waits-for-move" \
+	    "WALK_HOLD_LOCKED_UNCOUNTED:hold-waits-for-locked-move" \
+	    "WALK_NO_HOLD:interrupted" "WALK_DEEP_UNCHECKED:deep-two-renames"; do \
+	  mut=$${arm%%:*}; which=$${arm#*:}; \
+	  echo "== check-walk-hold MUST-FAIL control: $$mut in $$which"; \
+	  $(CC) $(ASANFLAGS) $(WALK_HOLD_DEFS) -DDC_TEST_HOOKS -DDC_TEST_$$mut $(HCPP) \
+	    -o repro_walk_hold_mut_$$mut repro_walk_hold.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	  if out=$$(timeout $(LANE_MUT_TIMEOUT) ./repro_walk_hold_mut_$$mut $$which 2>&1); then \
+	    echo "$$out" | grep -E 'FAIL' | sed 's/^ */  /'; \
+	  else \
+	    echo "$$out"; echo "check-walk-hold: MUTANT $$mut PASSED $$which -- the case is vacuous"; exit 1; \
+	  fi; \
+	done
+	@echo "== check-walk-hold: walks under moves ($(WALK_HOLD_ARGS))"
+	@set -e; $(CC) $(ASANFLAGS) $(WALK_HOLD_DEFS) -DDC_TEST_HOOKS $(HCPP) -o stress_walk_hold_asan \
+	  stress_walk_hold.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./stress_walk_hold_asan $(WALK_HOLD_ARGS)) || \
+	  { echo "$$out"; echo "check-walk-hold: FAIL (stress_walk_hold)"; exit 1; }; \
+	echo "$$out" | grep -E '^(walks|RESULT)'
+	@set -e; for mut in WALK_DEEP_UNCHECKED WALK_HOLD_MOVE_BLIND; do \
+	  echo "== check-walk-hold MUST-FAIL control under moves: $$mut"; \
+	  $(CC) $(ASANFLAGS) $(WALK_HOLD_DEFS) -DDC_TEST_HOOKS -DDC_TEST_$$mut $(HCPP) \
+	    -o stress_walk_hold_mut_$$mut stress_walk_hold.c dcache_bucketlock.c \
+	    $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	  if out=$$(timeout $(LANE_MUT_TIMEOUT) ./stress_walk_hold_mut_$$mut $(WALK_HOLD_ARGS) 2>/dev/null); then \
+	    echo "check-walk-hold: MUTANT $$mut PASSED -- the harness is vacuous"; exit 1; \
+	  fi; \
+	  echo "$$out" | grep -E '^RESULT'; \
+	done
+	@echo "== check-walk-hold: check-lane-count with the hold compiled in"
+	@$(MAKE) --no-print-directory check-lane LANE_EXTRA="-DDC_SB_LANE_COUNT -DDC_WALK_HOLD" \
+	  LANE_MUTS_EXTRA="LANE_LOOK_FIRST:raise-waits-for-move" | tail -1
+	@echo "check-walk-hold: PASS"
+
+check-walk-hold-tsan: stress_walk_hold.c dcache_bucketlock.c dcache_sb_lane.h $(HDRS) | check-lib
+	@test -f "$(URCU_TSAN_LIB)/liburcu-qsbr.so" || { \
+	  echo "ERROR: TSAN liburcu not found at $(URCU_TSAN_LIB) -- see the recipe"; \
+	  echo "       in the stress-tsan comment in this Makefile."; exit 1; }
+	$(CC) $(TSANFLAGS) $(WALK_HOLD_DEFS) -DDC_TEST_HOOKS $(KEEPID) $(TSAN_SLAB_CPP) \
+	  -I$(URCU_TSAN_INC) -I. -o stress_walk_hold_tsan stress_walk_hold.c \
+	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
+	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_walk_hold_tsan $(WALK_HOLD_TSAN_ARGS)
+
+# The cost of the walk without rename_lock, against the walk it replaces: the
+# same build without -DDC_WALK_HOLD.  bench_walk_hold_hooks counts the walks'
+# passes and holds, and can take the arrays away (its counters are a shared
+# line: time the other two).
+bench_walk_hold_old: bench_walk_hold.c dcache_bucketlock.c dcache_sb_lane.h $(HDRS) | check-lib
+	$(CC) $(CFLAGS) -DNDEBUG -DDC_MARK_GEN -DDC_SWEEP -DDC_MOUNT_LANE -DDC_SB_LANE_COUNT $(HCPP) \
+	  -o $@ bench_walk_hold.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS)
+bench_walk_hold_new: bench_walk_hold.c dcache_bucketlock.c dcache_sb_lane.h $(HDRS) | check-lib
+	$(CC) $(CFLAGS) -DNDEBUG $(WALK_HOLD_DEFS) $(HCPP) \
+	  -o $@ bench_walk_hold.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS)
+bench_walk_hold_hooks: bench_walk_hold.c dcache_bucketlock.c dcache_sb_lane.h $(HDRS) | check-lib
+	$(CC) $(CFLAGS) -DNDEBUG $(WALK_HOLD_DEFS) -DDC_TEST_HOOKS $(HCPP) \
+	  -o $@ bench_walk_hold.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS)
 
 # An exchange's two names exist before AND after its commit, so a lockless
 # lookup of either must never come back ABSENT.  Two detectors, because each is

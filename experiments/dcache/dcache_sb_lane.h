@@ -45,6 +45,20 @@
  * A thread does not pass through a quiescent state here.  What it costs is on
  * the other side: a move writes its counter twice, and raising reads one
  * counter a CPU (DC_LANE_SCAN_MIN, for a figure that a kernel would have).
+ *
+ * -DDC_WALK_HOLD, on the count arm: the hold of every move, for a walk
+ * towards the root that renames keep getting in the way of, or that cannot
+ * keep track of what it went through (dc_dentry_path()).  One flag and one
+ * lock for every super block, beside the lane of each; and the counters of
+ * moves in flight are one set for all of them, so that whoever raises either
+ * flag waits for every move in flight, whatever its super block.
+ *
+ * A move is counted for as long as it moves.  It takes its counter back only
+ * while it waits for a lock, which whoever raised a flag may hold while it
+ * reads the counters; once it has the lock it counts itself again and reads
+ * both flags again.  The lock of every move comes before the lock of a super
+ * block: a move that holds the second and finds the first raised lets go of
+ * the second before it waits.
  */
 #ifndef DCACHE_SB_LANE_H
 #define DCACHE_SB_LANE_H
@@ -94,6 +108,31 @@ struct sb_lane_counts {
 	unsigned long sweeps_locked;	/* sweeps that went again under the lock */
 	unsigned long finds_locked;	/* searches for a mountpoint that did */
 };
+
+#ifdef DC_WALK_HOLD
+#ifndef DC_SB_LANE_COUNT
+#error "-DDC_WALK_HOLD is on the count arm: add -DDC_SB_LANE_COUNT"
+#endif
+/* The hold of every move: one for all the super blocks. */
+struct sb_lane_all {
+	int up __attribute__((aligned(64)));	/* what every move reads */
+	pthread_mutex_t lock __attribute__((aligned(64)));
+	unsigned long holds;			/* sb_lane_hold_all() */
+	unsigned long slow;			/* attempts of moves that took it */
+};
+static struct sb_lane_all sb_lane_all = { .lock = PTHREAD_MUTEX_INITIALIZER };
+/* The counters of moves in flight, of every super block. */
+static struct sb_lane_slot sb_lane_all_slots[DC_LANE_SLOTS];
+
+static inline int sb_lane_all_up(void)
+{
+#ifdef DC_TEST_WALK_HOLD_MOVE_BLIND
+	return 0;		/* mutation arm: a move that does not look */
+#else
+	return caa_unlikely(uatomic_load(&sb_lane_all.up, CMM_RELAXED));
+#endif
+}
+#endif
 
 static inline int sb_lane_state(const struct sb_lane *l)
 {
@@ -154,7 +193,7 @@ static inline struct sb_lane_slot *sb_lane_my_slot(struct sb_lane *l)
  * committed.  A thread that takes a counter after the barrier reads the flag
  * after it too.
  */
-static void sb_lane_scan(struct sb_lane *l)
+static void sb_lane_scan_slots(struct sb_lane_slot *slots)
 {
 	int i, n;
 
@@ -165,8 +204,13 @@ static void sb_lane_scan(struct sb_lane *l)
 	if (n > DC_LANE_SLOTS)
 		n = DC_LANE_SLOTS;
 	for (i = 0; i < n; i++)
-		while (uatomic_load(&l->slots[i].in_flight, CMM_RELAXED))
+		while (uatomic_load(&slots[i].in_flight, CMM_RELAXED))
 			caa_cpu_relax();
+}
+
+static void sb_lane_scan(struct sb_lane *l)
+{
+	sb_lane_scan_slots(l->slots);
 }
 
 /* Returns with every move of this super block behind the lock. */
@@ -296,7 +340,124 @@ static inline void sb_lane_unlock(struct sb_lane *l)
 	pthread_mutex_unlock(&l->lock);
 }
 
-#ifdef DC_SB_LANE_COUNT
+#if defined(DC_SB_LANE_COUNT) && defined(DC_WALK_HOLD)
+/* One move, through its attempts. */
+struct sb_lane_pass {
+	int locked;		/* it holds the lock of the super block */
+	int fast;		/* its counter is up */
+	int all;		/* it holds the lock of every move */
+};
+#define SB_LANE_PASS_INIT	{ 0, 0, 0 }
+
+static inline void sb_lane_take(struct sb_lane *l, struct sb_lane_pass *p)
+{
+	pthread_mutex_lock(&l->lock);
+	uatomic_store(&l->slow, l->slow + 1, CMM_RELAXED);
+	uatomic_inc(&l->seq);
+	cmm_smp_mb__after_uatomic_inc();
+	p->locked = 1;
+}
+
+static inline void sb_lane_give(struct sb_lane *l, struct sb_lane_pass *p)
+{
+	uatomic_inc(&l->seq);
+	cmm_smp_mb__after_uatomic_inc();
+	pthread_mutex_unlock(&l->lock);
+	p->locked = 0;
+}
+
+/*
+ * At the head of an attempt, with no lock held and no transaction open.  The
+ * counter is up whenever the move holds no lock it is waiting for: through the
+ * attempts, and under the locks too, so that a hold of every move waits for a
+ * move that the lane of its super block put behind its lock.  The flags are
+ * read at each attempt, after the counter.
+ */
+static inline void sb_lane_move_enter(struct sb_lane *l, struct sb_lane_pass *p)
+{
+	struct sb_lane_slot *s = sb_lane_my_slot(l);
+
+	for (;;) {
+		int need_all, need_sb;
+
+#ifdef DC_TEST_LANE_LOOK_FIRST		/* mutation arm: read, then write */
+		need_all = !p->all && sb_lane_all_up();
+		need_sb = !p->locked && sb_lane_up(l);
+		if (!p->fast) {
+#ifdef DC_TEST_HOOKS
+			if (dc_test_lane_move_hook)
+				dc_test_lane_move_hook(0);
+#endif
+			uatomic_store(&s->in_flight, 1, CMM_RELAXED);
+			p->fast = 1;
+		}
+#else
+		if (!p->fast) {
+			uatomic_store(&s->in_flight, 1, CMM_RELAXED);
+			cmm_smp_mb();	/* the counter, before the flags */
+			p->fast = 1;
+		}
+		need_all = !p->all && sb_lane_all_up();
+		need_sb = !p->locked && sb_lane_up(l);
+#endif
+		if (!need_all && !need_sb)
+			return;
+		/* Not counted while it waits: whoever raised may hold the lock. */
+		uatomic_store(&s->in_flight, 0, CMM_RELEASE);
+		p->fast = 0;
+		if (need_all) {
+			if (p->locked)	/* the lock of every move comes first */
+				sb_lane_give(l, p);
+			pthread_mutex_lock(&sb_lane_all.lock);
+			uatomic_inc(&sb_lane_all.slow);
+			p->all = 1;
+		}
+		if (!p->locked && sb_lane_up(l))
+			sb_lane_take(l, p);
+#ifdef DC_TEST_WALK_HOLD_LOCKED_UNCOUNTED
+		return;		/* mutation arm: not counted under the locks */
+#endif
+	}
+}
+
+/* The move is over, committed or not. */
+static inline void sb_lane_move_exit(struct sb_lane *l, struct sb_lane_pass *p)
+{
+	if (p->fast) {
+		uatomic_store(&sb_lane_my_slot(l)->in_flight, 0, CMM_RELEASE);
+		p->fast = 0;
+	}
+	if (p->locked)
+		sb_lane_give(l, p);
+	if (p->all) {
+		pthread_mutex_unlock(&sb_lane_all.lock);
+		p->all = 0;
+	}
+}
+
+/*
+ * Returns with no move in flight, of any super block, and none to begin
+ * before sb_lane_unhold_all().  A walk calls it in its read-side section: it
+ * waits for the moves in flight and no grace period.
+ */
+static void sb_lane_hold_all(void)
+{
+	pthread_mutex_lock(&sb_lane_all.lock);
+	uatomic_store(&sb_lane_all.holds, sb_lane_all.holds + 1, CMM_RELAXED);
+	uatomic_store(&sb_lane_all.up, 1, CMM_RELAXED);
+#ifndef DC_TEST_WALK_HOLD_NO_WAIT	/* mutation arm: up, and no wait */
+	sb_lane_scan_slots(sb_lane_all_slots);
+#endif
+	cmm_smp_mb();			/* what the moves did, before the walk */
+}
+
+static void sb_lane_unhold_all(void)
+{
+	uatomic_store(&sb_lane_all.up, 0, CMM_RELEASE);
+	pthread_mutex_unlock(&sb_lane_all.lock);
+}
+
+#elif defined(DC_SB_LANE_COUNT)
 /* One move, through its attempts. */
 struct sb_lane_pass {
 	int locked;		/* it holds the lock */
@@ -405,7 +566,9 @@ static void sb_lane_init(struct sb_lane *l)
 	pthread_mutex_init(&l->lock, NULL);
 	pthread_mutex_init(&l->st_lock, NULL);
 	pthread_cond_init(&l->st_cond, NULL);
-#ifdef DC_SB_LANE_COUNT
+#if defined(DC_WALK_HOLD)
+	l->slots = sb_lane_all_slots;	/* one set for every super block */
+#elif defined(DC_SB_LANE_COUNT)
 	if (posix_memalign((void **) &l->slots, 128,
 			   sizeof(*l->slots) * DC_LANE_SLOTS) != 0)
 		abort();
@@ -418,7 +581,7 @@ static void sb_lane_destroy(struct sb_lane *l)
 {
 	while (sb_lane_state(l) != SBL_IDLE)
 		rcu_barrier();
-#ifdef DC_SB_LANE_COUNT
+#if defined(DC_SB_LANE_COUNT) && !defined(DC_WALK_HOLD)
 	free(l->slots);
 #endif
 	pthread_cond_destroy(&l->st_cond);

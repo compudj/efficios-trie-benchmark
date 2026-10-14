@@ -513,6 +513,26 @@ struct dentry *dc_lookup_dentry(struct dcache *dc, const struct dc_path *p);
 int dc_dentry_path(struct dcache *dc, const struct dentry *d,
 		   struct dc_path *out);
 
+/*
+ * -DDC_WALK_HOLD (bucket-lock engine, on -DDC_SB_LANE_COUNT and -DDC_MARK_GEN):
+ * the walk of dc_dentry_path() as the kernel can make it with no rename_lock.
+ * Sixteen notes on the stack; for a deeper path, an array of its depth, which
+ * may not be had; and after three passes that renames got in the way of, or
+ * with no array, a hold of every move of every super block for one more pass.
+ * dc_walk_stats() counts the walks, their passes, those that took an array
+ * and those that held the moves.
+ */
+struct dc_walk_stats {
+	unsigned long walks;
+	unsigned long passes;
+	unsigned long deep;
+	unsigned long holds;
+};
+void dc_walk_stats(struct dcache *dc, struct dc_walk_stats *st);
+/* Test-only (-DDC_TEST_HOOKS): the hold of every move, as a walk takes it. */
+void dc_test_hold_all_moves(void);
+void dc_test_unhold_all_moves(void);
+
 /* ---- verification ------------------------------------------------------- */
 
 /*

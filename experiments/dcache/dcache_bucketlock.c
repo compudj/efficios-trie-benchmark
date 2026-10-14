@@ -230,6 +230,19 @@ void (*dc_test_mnt_found_hook)(uint64_t id);
  */
 void (*dc_test_lane_move_hook)(int slow);
 #endif
+#ifdef DC_WALK_HOLD
+/*
+ * Test-only, the walk towards the root (dc_dentry_path()): it has gone
+ * through @n dentries in this pass, with every move held if @held.  And the
+ * array of notes for a deeper walk is not to be had while dc_test_walk_nomem.
+ */
+void (*dc_test_walk_step_hook)(uint32_t n, int held);
+int dc_test_walk_nomem;
+#define DC_TEST_WALK_STEP_HOOK(n, held)	do {				\
+		if (dc_test_walk_step_hook)				\
+			dc_test_walk_step_hook((n), (held));		\
+	} while (0)
+#endif
 /*
  * Test-only rendezvous in a move to another directory (repro_scan.c): with 0
  * when it has decided, with no lock held, whether to get a lingering entry
@@ -265,6 +278,9 @@ void (*dc_test_inflight_hook)(void);
 #define DC_TEST_SCAN_CLIMB_HOOK(dir)	do { } while (0)
 #define DC_TEST_SCAN_MOVE_HOOK(locked)	do { } while (0)
 #define DC_TEST_SWEEP_UP_HOOK(dir)	do { } while (0)
+#endif
+#if defined(DC_WALK_HOLD) && !defined(DC_TEST_HOOKS)
+#define DC_TEST_WALK_STEP_HOOK(n, held)	do { } while (0)
 #endif
 
 /*
@@ -1527,6 +1543,16 @@ struct dcache {
 	/* The lane of this super block (dcache_sb_lane.h). */
 	struct sb_lane lane;
 	struct sb_lane_counts lane_counts __attribute__((aligned(64)));
+#endif
+#ifdef DC_WALK_HOLD
+	/*
+	 * The walks towards the root: dc_walk_stats().  Counted only in the
+	 * builds with test hooks: every walker writing them would be a shared
+	 * line that the walk does not otherwise have.
+	 */
+	struct {
+		unsigned long walks, passes, deep, holds;
+	} walk_counts __attribute__((aligned(64)));
 #endif
 #ifdef DC_MOUNT_COUNT
 #ifdef DC_MOUNT_DENTRY
@@ -5615,24 +5641,98 @@ static inline struct dentry *named_top_rcu(struct dentry *host)
  * back.  Marks are monotone, so every top named its host across the turnaround
  * and the path existed then.  See dcache_txn.c's dc_dentry_path for the arms.
  */
+#ifdef DC_WALK_HOLD
+/*
+ * -DDC_WALK_HOLD: a walk that the kernel can make with no rename_lock.  Its
+ * notes are on the stack, as many as the kernel keeps there.  When they run
+ * out, mid-walk, they go to an array four times as large, and so on, which may
+ * not be had, as GFP_NOWAIT may not; the array is kept for the passes that
+ * follow.  A walk that renames got in the way of DC_WALK_TRIES times, or that
+ * has no array for its depth, holds every move (sb_lane_hold_all()) and walks
+ * once more, with nothing to check.
+ */
+#define DC_WALK_NOTES	16
+#define DC_WALK_TRIES	3
+
+#ifdef DC_TEST_HOOKS
+#define DC_WALK_COUNT(dc, what)	uatomic_inc(&(dc)->walk_counts.what)
+#else
+#define DC_WALK_COUNT(dc, what)	do { } while (0)
+#endif
+
+/* The @cap notes of @latch, in an array of four times as many, or NULL. */
+static struct dentry **walk_notes_grow(struct dentry **latch, uint32_t cap,
+				       struct dentry **stack)
+{
+	struct dentry **a;
+
+#ifdef DC_TEST_HOOKS
+	if (uatomic_load(&dc_test_walk_nomem, CMM_RELAXED))
+		return NULL;
+#endif
+	a = malloc(4 * cap * sizeof(*a));
+	if (!a)
+		return NULL;
+	memcpy(a, latch, cap * sizeof(*a));
+	if (latch != stack)
+		free(latch);
+	return a;
+}
+
+void dc_walk_stats(struct dcache *dc, struct dc_walk_stats *st)
+{
+	st->walks = uatomic_load(&dc->walk_counts.walks, CMM_RELAXED);
+	st->passes = uatomic_load(&dc->walk_counts.passes, CMM_RELAXED);
+	st->deep = uatomic_load(&dc->walk_counts.deep, CMM_RELAXED);
+	st->holds = uatomic_load(&dc->walk_counts.holds, CMM_RELAXED);
+}
+
+#ifdef DC_TEST_HOOKS
+void dc_test_hold_all_moves(void)
+{
+	sb_lane_hold_all();
+}
+
+void dc_test_unhold_all_moves(void)
+{
+	sb_lane_unhold_all();
+}
+#endif
+#endif	/* DC_WALK_HOLD */
+
 int dc_dentry_path(struct dcache *dc, const struct dentry *d,
 		   struct dc_path *out)
 {
 	struct dentry *handle = (struct dentry *) (uintptr_t) d;
-#ifdef DC_MARK_GEN
+#ifdef DC_WALK_HOLD
+	struct dentry *notes[DC_WALK_NOTES];
+	struct dentry **latch = notes;
+	uint32_t cap = DC_WALK_NOTES;
+	unsigned int tries = DC_WALK_TRIES;
+	int held = 0;
+#elif defined(DC_MARK_GEN)
 	struct dentry *latch[DC_PATH_MAX];
 #endif
 	uint32_t n, k;
 	int ret;
 
+#ifdef DC_WALK_HOLD
+	DC_WALK_COUNT(dc, walks);
+#endif
 	rcu_read_lock();
 	for (;;) {
 		struct dentry *host = handle;
 		int stale = 0;
+#ifdef DC_WALK_HOLD
+		int nomem = 0;
+#endif
 #ifndef DC_MARK_GEN
 		void *g0 = bl_read(&dc->rename_gen, DC_GEN_TAG);
 #endif
 
+#ifdef DC_WALK_HOLD
+		DC_WALK_COUNT(dc, passes);
+#endif
 		n = 0;
 		ret = 0;
 		while (host != dc->root) {
@@ -5644,7 +5744,28 @@ int dc_dentry_path(struct dcache *dc, const struct dentry *d,
 			}
 			top = named_top_rcu(host);
 			DC_INAME_COPY(&out->comp[DC_PATH_MAX - 1 - n], top);
-#ifdef DC_MARK_GEN
+#if defined(DC_WALK_HOLD)
+			if (!held) {
+				cmm_smp_rmb();	/* identity before the confirm */
+				if (top_unhashed_rcu(top)) {
+					stale = 1;
+					break;
+				}
+				if (n == cap) {
+					struct dentry **a;
+
+					a = walk_notes_grow(latch, cap, notes);
+					if (!a) {
+						nomem = 1;
+						break;
+					}
+					latch = a;
+					cap *= 4;
+					DC_WALK_COUNT(dc, deep);
+				}
+				latch[n] = top;
+			}
+#elif defined(DC_MARK_GEN)
 			cmm_smp_rmb();		/* identity before the confirm */
 			if (top_unhashed_rcu(top)) {
 				stale = 1;	/* demoted under us: re-climb */
@@ -5654,9 +5775,37 @@ int dc_dentry_path(struct dcache *dc, const struct dentry *d,
 #endif
 			host = DC_IPARENT(top);
 			n++;
+#ifdef DC_WALK_HOLD
+			DC_TEST_WALK_STEP_HOOK(n, held);
+#endif
 		}
 		if (ret)
 			break;
+#ifdef DC_WALK_HOLD
+		if (held)
+			break;		/* nothing moved: the path is the one there is */
+		if (!stale && !nomem) {
+			cmm_smp_rmb();	/* the climb before the check */
+#ifdef DC_TEST_WALK_DEEP_UNCHECKED	/* mutation arm: the array taken at its word */
+			if (latch == notes)
+#endif
+			for (k = 0; k < n; k++)
+				if (top_unhashed_rcu(latch[k]))
+					stale = 1;
+			if (!stale)
+				break;
+		}
+		if (stale) {
+#ifndef DC_TEST_WALK_NO_HOLD		/* mutation arm: tries for ever */
+			if (--tries)
+#endif
+				continue;
+		}
+		/* Renames kept getting in the way, or no notes for this depth. */
+		sb_lane_hold_all();
+		held = 1;
+		DC_WALK_COUNT(dc, holds);
+#else
 		if (stale)
 			continue;
 		cmm_smp_rmb();			/* the climb before the check */
@@ -5670,8 +5819,17 @@ int dc_dentry_path(struct dcache *dc, const struct dentry *d,
 		if (bl_read(&dc->rename_gen, DC_GEN_TAG) == g0)
 			break;
 #endif
+#endif
 	}
+#ifdef DC_WALK_HOLD
+	if (held)
+		sb_lane_unhold_all();
+#endif
 	rcu_read_unlock();
+#ifdef DC_WALK_HOLD
+	if (latch != notes)
+		free(latch);
+#endif
 	if (ret)
 		return ret;
 	(void) k;
