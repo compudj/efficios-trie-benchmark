@@ -766,9 +766,23 @@ static inline void bl_unlock2(struct urcu_txn_sw_hlist_head *x,
 }
 
 /*
+ * The heads a rename and an exchange lock.  -DDC_NEST_WALK adds the head of
+ * each directory that is moved, as the kernel's d_move() locks the dentry it
+ * moves, a child of the directories whose heads it locks too: see
+ * dc_nest_walk().
+ */
+#ifdef DC_NEST_WALK
+#define DC_RENAME_HEADS	5
+#define DC_XCHG_HEADS	6
+#else
+#define DC_RENAME_HEADS	4
+#define DC_XCHG_HEADS	4
+#endif
+
+/*
  * Lock up to @n bucket heads in ADDRESS ORDER, de-duplicating coincident heads
  * (a same-parent rename shares one child head; a hash collision can share a
- * bucket).  Sorts @h in place (@n is tiny -- <= 4); pass the SAME array, still
+ * bucket).  Sorts @h in place (@n is tiny -- <= 6); pass the SAME array, still
  * sorted, to bl_unlock_n.
  */
 static inline void bl_lock_n(struct urcu_txn_sw_hlist_head **h, int n)
@@ -3621,7 +3635,7 @@ static int stack_shell(struct dcache *dc,
 	 * and commit through the branch-lean commit_sw. */
 	urcu_txn_declare_disjoint(&txn);
 	for (;;) {
-		struct urcu_txn_sw_hlist_head *heads[4];
+		struct urcu_txn_sw_hlist_head *heads[DC_RENAME_HEADS];
 		enum urcu_txn_status st;
 		int marked = 0;
 
@@ -3703,10 +3717,13 @@ static int stack_shell(struct dcache *dc,
 		heads[1] = &from_parent->d_child_head;
 		heads[2] = new_bucket;
 		heads[3] = &new_parent->d_child_head;
-		bl_lock_n(heads, 4);
+#ifdef DC_NEST_WALK
+		heads[4] = &host->d_child_head;	/* the kernel's d_lock of the dentry */
+#endif
+		bl_lock_n(heads, DC_RENAME_HEADS);
 		(void) bl_hlist_resolve(rcu_dereference(top->d_hash.next), &marked);
 		if (marked) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_RENAME_HEADS);
 			if (cross_parent)
 				uatomic_and(&host->d_moving, ~1UL);
 			urcu_txn_conflict(&txn);
@@ -3717,7 +3734,7 @@ static int stack_shell(struct dcache *dc,
 		/* Does a scan need what this move leaves?  linger_wanted(). */
 		lingers = cross_parent && linger_needed_locked(dc, lg != NULL);
 		if (lingers && !lg) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_RENAME_HEADS);
 			uatomic_and(&host->d_moving, ~1UL);
 			urcu_txn_conflict(&txn);
 			urcu_txn_end(&txn);
@@ -3735,7 +3752,7 @@ static int stack_shell(struct dcache *dc,
 		/* See the other stack_shell: a negative destination directory
 		 * must refuse a rename INTO it, checked under its child head. */
 		if (!DC_IS_POSITIVE(new_parent)) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_RENAME_HEADS);
 			if (cross_parent)
 				uatomic_and(&host->d_moving, ~1UL);
 			urcu_txn_abandon(&txn);
@@ -3747,7 +3764,7 @@ static int stack_shell(struct dcache *dc,
 		/* The destination re-check under new_bucket (this variant had
 		 * none: see dest_claim_locked), replacing a negative occupant. */
 		if (dest_claim_locked(dc, new_parent, new_name, top, &neg)) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_RENAME_HEADS);
 			if (cross_parent)
 				uatomic_and(&host->d_moving, ~1UL);
 			urcu_txn_abandon(&txn);
@@ -3770,7 +3787,7 @@ static int stack_shell(struct dcache *dc,
 		 */
 		if (cross_parent && mnt_move_counted(host) &&
 		    (ms.for_a != host || !mnt_shift_lock(dc, &ms))) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_RENAME_HEADS);
 			uatomic_and(&host->d_moving, ~1UL);
 			/* abandon(), not conflict(): see mnt_shift_enter() */
 #ifdef DC_TEST_MNT_KEEP_LANE
@@ -3822,7 +3839,7 @@ static int stack_shell(struct dcache *dc,
 			linger_publish(lg, from_parent, host);
 #endif
 		DC_TS_COMMIT(DC_TS_STACK, &txn, st);
-		bl_unlock_n(heads, 4);
+		bl_unlock_n(heads, DC_RENAME_HEADS);
 		urcu_txn_end(&txn);
 #ifdef DC_MOUNT_COUNT
 		if (ms.locked) {
@@ -4197,7 +4214,7 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 	urcu_txn_init(&txn, &dc->domain);
 	urcu_txn_declare_disjoint(&txn);	/* pure-SW: 4 replaces + 2 demotes + 2 reparents, all distinct */
 	for (;;) {
-		struct urcu_txn_sw_hlist_head *heads[4];
+		struct urcu_txn_sw_hlist_head *heads[DC_XCHG_HEADS];
 		struct dentry *topa, *topb;
 		enum urcu_txn_status st;
 		int ma = 0, mb = 0, ca, cb;
@@ -4289,11 +4306,15 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 		heads[1] = bucket_b;
 		heads[2] = &pa->d_child_head;
 		heads[3] = &pb->d_child_head;
-		bl_lock_n(heads, 4);
+#ifdef DC_NEST_WALK
+		heads[4] = &hosta->d_child_head;	/* the kernel's d_lock of each */
+		heads[5] = &hostb->d_child_head;
+#endif
+		bl_lock_n(heads, DC_XCHG_HEADS);
 		(void) bl_hlist_resolve(rcu_dereference(topa->d_hash.next), &ma);
 		(void) bl_hlist_resolve(rcu_dereference(topb->d_hash.next), &mb);
 		if (ma || mb) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_XCHG_HEADS);
 			if (cross) {
 				uatomic_and(&hosta->d_moving, ~1UL);
 				uatomic_and(&hostb->d_moving, ~1UL);
@@ -4307,7 +4328,7 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 		/* Does a scan need what this exchange leaves?  linger_wanted(). */
 		if (cross && linger_needed_locked(dc, ga != NULL)) {
 			if (!ga) {
-				bl_unlock_n(heads, 4);
+				bl_unlock_n(heads, DC_XCHG_HEADS);
 				uatomic_and(&hosta->d_moving, ~1UL);
 				uatomic_and(&hostb->d_moving, ~1UL);
 				urcu_txn_conflict(&txn);
@@ -4336,7 +4357,7 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 		    (mnt_move_counted(hosta) || mnt_move_counted(hostb)) &&
 		    (!(ms.for_a == hosta && ms.for_b == hostb) ||
 		     !mnt_shift_lock(dc, &ms))) {
-			bl_unlock_n(heads, 4);
+			bl_unlock_n(heads, DC_XCHG_HEADS);
 			uatomic_and(&hosta->d_moving, ~1UL);
 			uatomic_and(&hostb->d_moving, ~1UL);
 			urcu_txn_abandon(&txn);	/* not conflict(): as there */
@@ -4428,7 +4449,7 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 		}
 #endif
 		DC_TS_COMMIT(DC_TS_XCHG, &txn, st);
-		bl_unlock_n(heads, 4);
+		bl_unlock_n(heads, DC_XCHG_HEADS);
 		urcu_txn_end(&txn);
 #ifdef DC_MOUNT_COUNT
 		if (ms.locked) {
@@ -4692,6 +4713,138 @@ long dc_readdir(struct dcache *dc, const struct dc_path *path,
 	rcu_read_unlock();
 	return count;
 }
+
+#ifdef DC_NEST_WALK
+/*
+ * ---- the walk with nested locks (d_walk() with its d_lock) ---------------
+ *
+ * The kernel's d_walk() holds the d_lock of a directory while it goes through
+ * its children, and takes the d_lock of each child with it: a parent before
+ * its child.  Its d_move() locks the dentry it moves with the parents it moves
+ * it between, those in an order found under rename_lock.  Moves that lock by
+ * address, with nothing to serialize them, meet such a walk the other way
+ * round whenever a child lies below its parent in memory.  Here a head stands
+ * for the d_lock of its directory, and -DDC_NEST_WALK has a move lock the head
+ * of the directory it moves with the others (DC_RENAME_HEADS).
+ *
+ * dc_nest_walk() takes the head of each directory at @path and below, and with
+ * it the head of each of its children.  -DDC_NEST_KERNEL takes them as the
+ * kernel does today, parent then child.  Otherwise by address: found under
+ * RCU, a child below its parent in memory is taken after the parent has been
+ * let go of, both in order, and then the walk looks again whether the child
+ * is still in the parent's list, going over the list again if it is not.
+ * -DDC_NEST_TRYLOCK first tries such a child with no wait, which keeps the
+ * order as well, and lets go of the parent only when the try fails.
+ */
+#ifdef DC_TEST_HOOKS
+/*
+ * At child @id: 0, the parent held, about to take the child; 1, the parent
+ * let go of, about to take both.
+ */
+void (*dc_test_nest_hook)(int where, uint64_t id);
+#define DC_TEST_NEST_HOOK(w, c)	do {					\
+		if (dc_test_nest_hook)					\
+			dc_test_nest_hook((w), (c)->d_id);		\
+	} while (0)
+#else
+#define DC_TEST_NEST_HOOK(w, c)	do { } while (0)
+#endif
+
+#define DC_NEST_STACK	256
+
+#ifdef DC_NEST_TRYLOCK
+static inline int bl_trylock(struct urcu_txn_sw_hlist_head *h)
+{
+	uintptr_t *p = (uintptr_t *) &h->first;
+
+	return !(__atomic_fetch_or(p, DC_BL_LOCK, __ATOMIC_ACQUIRE) & DC_BL_LOCK);
+}
+#endif
+
+long dc_nest_walk(struct dcache *dc, const struct dc_path *path,
+		  struct dc_nest_stats *st)
+{
+	struct dentry *stack[DC_NEST_STACK];
+	struct dentry *dir;
+	long seen = 0;
+	int sp = 0;
+	uint32_t i;
+
+	rcu_read_lock();
+	dir = dc->root;
+	for (i = 0; i < path->ndepth && dir; i++)
+		dir = txn_child_lookup_rcu(dc, dir, &path->comp[i]);
+	if (!dir) {
+		rcu_read_unlock();
+		return -ENOENT;
+	}
+	stack[sp++] = dir;
+	while (sp) {
+		struct dentry *d = stack[--sp];
+		struct urcu_txn_sw_hlist_node *n;
+
+		st->dirs++;
+		bl_lock(&d->d_child_head);
+#ifndef DC_NEST_KERNEL
+again:
+#endif
+		for (n = bl_hlist_first_rcu(&d->d_child_head); n;
+		     n = bl_hlist_next_rcu(n)) {
+			struct dentry *top = sib_dentry(n);
+			struct dentry *c = host_of_rcu(top);
+			struct urcu_txn_sw_hlist_node *m;
+
+#ifdef DC_SCAN_LINGER
+			if (node_lingers(top))
+				continue;
+#endif
+			DC_TEST_NEST_HOOK(0, c);
+#ifdef DC_NEST_KERNEL
+			bl_lock(&c->d_child_head);
+#else
+			if (&c->d_child_head > &d->d_child_head) {
+				bl_lock(&c->d_child_head);
+#ifdef DC_NEST_TRYLOCK
+			} else if (bl_trylock(&c->d_child_head)) {
+				/* Out of order, but it never waits: free, taken. */
+#endif
+			} else {
+				bl_unlock(&d->d_child_head);
+				DC_TEST_NEST_HOOK(1, c);
+				bl_lock(&c->d_child_head);
+				bl_lock(&d->d_child_head);
+				/*
+				 * Still in the list?  A move takes its entry out
+				 * of the list and of its chain in one commit, with
+				 * this head held.
+				 */
+#ifndef DC_TEST_NEST_NO_RECHECK	/* mutation arm: the plan taken at its word */
+				if (top_unhashed_rcu(top)) {
+					bl_unlock(&c->d_child_head);
+					st->again++;
+					goto again;
+				}
+#endif
+			}
+#endif
+			/* Both held: the child is in the parent's list. */
+			if (top_unhashed_rcu(top))
+				st->wrong++;
+			/* What d_walk() does with a child, here a look below. */
+			for (m = bl_hlist_first_rcu(&c->d_child_head); m;
+			     m = bl_hlist_next_rcu(m))
+				st->entries++;
+			bl_unlock(&c->d_child_head);
+			seen++;
+			if (sp < DC_NEST_STACK)
+				stack[sp++] = c;
+		}
+		bl_unlock(&d->d_child_head);
+	}
+	rcu_read_unlock();
+	return seen;
+}
+#endif /* DC_NEST_WALK */
 
 #ifdef DC_SCAN
 /* ---- the subtree scan (d_walk) ------------------------------------------ */

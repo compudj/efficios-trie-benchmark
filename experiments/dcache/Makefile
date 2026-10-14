@@ -103,7 +103,7 @@ HDRS     := dcache.h seqcount.h dcache_lru.h dcache_lru_shrink.h dcache_bench_ra
 	check-pernode check-mark check-bucketlock check-bucketlock-tsan \
 	check-walk-holdoff check-scan check-sweep check-sweep-tsan check-mount check-mount-tsan \
 	check-lane check-lane-tsan check-lane-count check-lane-count-tsan \
-	check-walk-hold check-walk-hold-tsan \
+	check-walk-hold check-walk-hold-tsan check-nest-walk check-nest-walk-tsan \
 	check-filetype repro-samedir churn check-churn check-churn-evict \
 	check-seqlock-arms stress-seqlock-build \
 	check-deque check-deque-tsan \
@@ -1064,6 +1064,84 @@ check-walk-hold-tsan: stress_walk_hold.c dcache_bucketlock.c dcache_sb_lane.h $(
 	  -I$(URCU_TSAN_INC) -I. -o stress_walk_hold_tsan stress_walk_hold.c \
 	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
 	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_walk_hold_tsan $(WALK_HOLD_TSAN_ARGS)
+
+# THE ORDER OF NESTED LOCKS (-DDC_NEST_WALK): the kernel's d_walk() holds a
+# directory's d_lock and takes a child's with it, a parent before its child,
+# and its d_move() locks the dentry it moves with its parents in an order found
+# under rename_lock.  Moves that lock by address with nothing to serialize them
+# deadlock with such a walk when a child lies below its parent in memory.  The
+# user's way out: find the locks under RCU, take them by address, look again.
+# Here a directory's head stands for its d_lock; a move locks the head of the
+# directory it moves too; dc_nest_walk() is the walk.
+#
+#   repro_nest_walk.c  a walk at rest; a walk holding a parent against a rename
+#     between it and a child below it in memory, and against a rename of that
+#     child within it; a walk that let go of the parent, against the child
+#     renamed out of it.
+#   stress_nest_walk.c  movers send directories into one another's, and rename
+#     files within them; walkers go through the tree; a watchdog ends the run
+#     if a thread stops for good; a child held with a parent it has left is
+#     counted as wrong.
+#
+# The builds that must FAIL: -DDC_NEST_KERNEL, a parent before its child as
+# today (rename-between and rename-within stop for good, and so does the
+# stress); NEST_NO_RECHECK, the plan taken at its word (moved-out, and the
+# stress counts wrong children).  -DDC_NEST_TRYLOCK, a child below its parent
+# tried first with no wait, has to pass as the plain arm does.  Last,
+# check-bucketlock with the arm compiled in.
+NEST_DEFS := -DDC_MARK_GEN -DDC_NEST_WALK
+NEST_ARGS ?= 4 2 10
+NEST_TSAN_ARGS ?= 4 2 20
+check-nest-walk: repro_nest_walk.c stress_nest_walk.c dcache_bucketlock.c $(HDRS) | check-lib
+	@set -e; for arm in "" "-DDC_NEST_TRYLOCK"; do \
+	  echo "== check-nest-walk: one interleaving at a time $$arm"; \
+	  $(CC) $(ASANFLAGS) $(NEST_DEFS) $$arm -DDC_TEST_HOOKS $(HCPP) -o repro_nest_walk_asan \
+	    repro_nest_walk.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	  out=$$(timeout $(SHARED_TIMEOUT) ./repro_nest_walk_asan) || \
+	    { echo "$$out"; echo "check-nest-walk: FAIL (repro_nest_walk $$arm)"; exit 1; }; \
+	  echo "$$out" | tail -1; \
+	done
+	@set -e; for arm in "NEST_KERNEL:rename-between" "NEST_KERNEL:rename-within" \
+	    "TEST_NEST_NO_RECHECK:moved-out"; do \
+	  mut=$${arm%%:*}; which=$${arm#*:}; \
+	  echo "== check-nest-walk MUST-FAIL control: $$mut in $$which"; \
+	  $(CC) $(ASANFLAGS) $(NEST_DEFS) -DDC_TEST_HOOKS -DDC_$$mut $(HCPP) \
+	    -o repro_nest_walk_mut_$$mut repro_nest_walk.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	  if out=$$(timeout $(LANE_MUT_TIMEOUT) ./repro_nest_walk_mut_$$mut $$which 2>&1); then \
+	    echo "$$out" | grep -E 'FAIL' | sed 's/^ */  /'; \
+	  else \
+	    echo "$$out"; echo "check-nest-walk: MUTANT $$mut PASSED $$which -- the case is vacuous"; exit 1; \
+	  fi; \
+	done
+	@set -e; for arm in "" "-DDC_NEST_TRYLOCK"; do \
+	  echo "== check-nest-walk: walks under moves ($(NEST_ARGS)) $$arm"; \
+	  $(CC) $(ASANFLAGS) $(NEST_DEFS) $$arm $(HCPP) -o stress_nest_walk_asan \
+	    stress_nest_walk.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	  out=$$(timeout $(SHARED_TIMEOUT) ./stress_nest_walk_asan $(NEST_ARGS)) || \
+	    { echo "$$out"; echo "check-nest-walk: FAIL (stress_nest_walk $$arm)"; exit 1; }; \
+	  echo "$$out" | grep -E '^(walks|RESULT)'; \
+	done
+	@set -e; for mut in NEST_KERNEL TEST_NEST_NO_RECHECK; do \
+	  echo "== check-nest-walk MUST-FAIL control under moves: $$mut"; \
+	  $(CC) $(ASANFLAGS) $(NEST_DEFS) -DDC_$$mut $(HCPP) -o stress_nest_walk_mut_$$mut \
+	    stress_nest_walk.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	  if out=$$(timeout $(LANE_MUT_TIMEOUT) ./stress_nest_walk_mut_$$mut $(NEST_ARGS) 2>/dev/null); then \
+	    echo "check-nest-walk: MUTANT $$mut PASSED -- the harness is vacuous"; exit 1; \
+	  fi; \
+	  echo "$$out" | grep -E '^(STOPPED|RESULT)'; \
+	done
+	@echo "== check-nest-walk: check-bucketlock with the arm compiled in"
+	@$(MAKE) --no-print-directory check-bucketlock KEEPID="$(KEEPID) -DDC_NEST_WALK" | grep -E '^RESULT' | sort | uniq -c
+	@echo "check-nest-walk: PASS"
+
+check-nest-walk-tsan: stress_nest_walk.c dcache_bucketlock.c $(HDRS) | check-lib
+	@test -f "$(URCU_TSAN_LIB)/liburcu-qsbr.so" || { \
+	  echo "ERROR: TSAN liburcu not found at $(URCU_TSAN_LIB) -- see the recipe"; \
+	  echo "       in the stress-tsan comment in this Makefile."; exit 1; }
+	$(CC) $(TSANFLAGS) $(NEST_DEFS) $(KEEPID) $(TSAN_SLAB_CPP) \
+	  -I$(URCU_TSAN_INC) -I. -o stress_nest_walk_tsan stress_nest_walk.c \
+	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
+	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_nest_walk_tsan $(NEST_TSAN_ARGS)
 
 # The cost of the walk without rename_lock, against the walk it replaces: the
 # same build without -DDC_WALK_HOLD.  bench_walk_hold_hooks counts the walks'

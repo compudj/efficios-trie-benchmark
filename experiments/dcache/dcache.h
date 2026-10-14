@@ -522,6 +522,24 @@ int dc_dentry_path(struct dcache *dc, const struct dentry *d,
  * dc_walk_stats() counts the walks, their passes, those that took an array
  * and those that held the moves.
  */
+/*
+ * -DDC_NEST_WALK (bucket-lock engine): a walk that holds the head of a
+ * directory and, with it, the head of each child, as the kernel's d_walk()
+ * holds a parent's d_lock and a child's; and moves that lock the head of a
+ * directory they move.  -DDC_NEST_KERNEL takes a parent before its child, as
+ * the kernel does; otherwise by address, the child looked at again in the
+ * parent's list after.  dc_nest_walk() returns the children it went through
+ * in the directory at @path and below, or -ENOENT.
+ */
+struct dc_nest_stats {
+	long dirs;		/* directories whose list it went through */
+	long entries;		/* entries of their children's lists */
+	long again;		/* lists gone over again: a child had moved */
+	long wrong;		/* children held with a parent whose list they had left */
+};
+long dc_nest_walk(struct dcache *dc, const struct dc_path *path,
+		  struct dc_nest_stats *st);
+
 struct dc_walk_stats {
 	unsigned long walks;
 	unsigned long passes;
