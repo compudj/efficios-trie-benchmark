@@ -101,7 +101,8 @@ HDRS     := dcache.h seqcount.h dcache_lru.h dcache_lru_shrink.h dcache_bench_ra
 	stress-dirs-tsan xchg xchg-asan xchg-tsan check-xchg-absent repro-rename-dup \
 	bench bench-check bench-asan \
 	check-pernode check-mark check-bucketlock check-bucketlock-tsan \
-	check-walk-holdoff check-scan check-mount check-mount-tsan \
+	check-walk-holdoff check-scan check-sweep check-sweep-tsan check-mount check-mount-tsan \
+	check-lane check-lane-tsan check-lane-count check-lane-count-tsan \
 	check-filetype repro-samedir churn check-churn check-churn-evict \
 	check-seqlock-arms stress-seqlock-build \
 	check-deque check-deque-tsan \
@@ -544,6 +545,82 @@ check-scan: $(SCAN_SRCS) $(HDRS) | check-lib
 	done
 	@echo "check-scan: PASS"
 
+# THE SWEEP vs MOVES: dc_sweep() of a directory while directories move below
+# it, into it and out, on the bucket lock engine.  It is the kernel's d_walk()
+# without rename_lock, for those who prune: it keeps no stack, comes back from
+# a directory through the parent that the directory has by then, and stops
+# where the directory wears a shell (dcache.h).  -DDC_SWEEP compiles nothing
+# into a rename.  Two harnesses, as for the scan:
+#
+#   repro_sweep.c  one sweep at a time, parked by a hook while a move or two
+#     go under it, from a tree at rest.  Each case plain and with the skip.
+#   stress_dcache_sweep.c  sweeps of /r and of its directories against movers
+#     at full speed.  No sweep may report what is fixed outside its root, and
+#     one that does not say it stopped has what is fixed below its root, once.
+#     Run on the usual mix and on one with fifteen times the patient moves of
+#     a big directory, which is what stops a sweep that has the skip.
+#
+# Three broken builds must FAIL, or the harnesses prove nothing.  By the case
+# of repro_sweep that tells them:
+#   sweep_nocheck     moved-out      no look at the shell on the way out: up
+#                                    into /o
+#   sweep_norecheck   moved-leaving  one look, before the parent is read
+#   sweep_foldatonce  moved-under    the fold does not wait for a grace
+#                                    period, so the directory wears no shell
+#                                    when the sweep leaves it
+# The stress test has to fail the first.  It does so on a freed shell: the
+# link of a directory that a shell names is where the directory was before the
+# first of its moves since its last fold, and nothing keeps that up.  The
+# other two are out of its reach (see its header).
+SWEEP_ARGS ?= 3 2 6 4 120000
+SWEEP_PATIENT_ARGS ?= 3 2 6 4 20000 30
+SWEEP_TSAN_ARGS ?= 4 3 6 4 6000 20
+SWEEP_DEFS := -DDC_MARK_GEN -DDC_SWEEP
+check-sweep: repro_sweep.c stress_dcache_sweep.c dcache_bucketlock.c $(HDRS) | check-lib
+	@echo "== check-sweep: one interleaving at a time"
+	@set -e; $(CC) $(ASANFLAGS) $(SWEEP_DEFS) -DDC_TEST_HOOKS $(HCPP) -o repro_sweep_asan \
+	  repro_sweep.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./repro_sweep_asan) || \
+	  { echo "$$out"; echo "check-sweep: FAIL (repro_sweep)"; exit 1; }; \
+	echo "$$out" | tail -1
+	@set -e; for arm in "nocheck:-DDC_TEST_SWEEP_NO_CHECK:moved-out" \
+	    "norecheck:-DDC_TEST_SWEEP_NO_RECHECK:moved-leaving" \
+	    "foldatonce:-DDC_TEST_SWEEP_FOLD_AT_ONCE:moved-under"; do \
+	  name=$${arm%%:*}; rest=$${arm#*:}; defs=$${rest%%:*}; which=$${rest#*:}; \
+	  echo "== check-sweep MUST-FAIL control: $$name in $$which"; \
+	  $(CC) $(ASANFLAGS) $(SWEEP_DEFS) -DDC_TEST_HOOKS $$defs $(HCPP) -o repro_sweep_mut_$$name \
+	    repro_sweep.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	  out=$$(timeout $(SHARED_TIMEOUT) ./repro_sweep_mut_$$name $$which) || \
+	    { echo "$$out"; echo "check-sweep: MUTANT $$name PASSED $$which -- the case is vacuous"; exit 1; }; \
+	  echo "$$out" | grep -m1 FAIL | sed 's/^/  /'; \
+	done
+	@set -e; $(CC) $(ASANFLAGS) $(SWEEP_DEFS) $(HCPP) -o stress_sweep_asan \
+	  stress_dcache_sweep.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	for args in "$(SWEEP_ARGS)" "$(SWEEP_PATIENT_ARGS)"; do \
+	  echo "== check-sweep: under movers ($$args)"; \
+	  out=$$(timeout $(SHARED_TIMEOUT) ./stress_sweep_asan $$args) || \
+	    { echo "$$out"; echo "check-sweep: FAIL ($$args)"; exit 1; }; \
+	  echo "$$out" | grep -E "^(plain|skip )" | sed 's/^/  /'; \
+	  echo "$$out" | tail -1; \
+	done
+	@echo "== check-sweep MUST-FAIL control under movers: no look at the shell"
+	@set -e; $(CC) $(ASANFLAGS) $(SWEEP_DEFS) -DDC_TEST_SWEEP_NO_CHECK $(HCPP) -o stress_sweep_mut_nocheck \
+	  stress_dcache_sweep.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	if out=$$(timeout $(SHARED_TIMEOUT) ./stress_sweep_mut_nocheck $(SWEEP_ARGS) 2>&1); then \
+	  echo "check-sweep: MUTANT nocheck PASSED -- the harness is vacuous"; exit 1; \
+	else echo "$$out" | grep -m1 -E "ERROR: AddressSanitizer|^RESULT" | cut -c1-100 | sed 's/^/  /'; \
+	  echo "  fails as it must"; fi
+	@echo "check-sweep: PASS"
+
+check-sweep-tsan: stress_dcache_sweep.c dcache_bucketlock.c $(HDRS) | check-lib
+	@test -f "$(URCU_TSAN_LIB)/liburcu-qsbr.so" || { \
+	  echo "ERROR: TSAN liburcu not found at $(URCU_TSAN_LIB) -- see the recipe"; \
+	  echo "       in the stress-tsan comment in this Makefile."; exit 1; }
+	$(CC) $(TSANFLAGS) $(SWEEP_DEFS) $(KEEPID) $(TSAN_SLAB_CPP) \
+	  -I$(URCU_TSAN_INC) -I. -o stress_sweep_tsan stress_dcache_sweep.c \
+	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
+	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_sweep_tsan $(SWEEP_TSAN_ARGS)
+
 # The mount count (dcache_mount.h): "is there a mountpoint below this
 # directory", kept as a count in place of the search that the kernel makes with
 # d_walk().  A dentry with a mountpoint at or below it has a count, hashed by
@@ -722,6 +799,182 @@ check-mount-tsan: stress_dcache_mount.c dcache_bucketlock.c dcache_mount.h $(HDR
 	  -I$(URCU_TSAN_INC) -I. -o stress_mount_inline_tsan stress_dcache_mount.c \
 	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
 	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_mount_inline_tsan 4 3 1 2 5000
+
+# THE LANE OF A SUPER BLOCK (dcache_sb_lane.h): a lock that a rename takes only
+# while somebody needs the renames of that super block held still, and a flag
+# that says so.  Whoever raises the flag waits for a grace period, after which
+# every move is behind the lock; the flag comes down a grace period after the
+# last of them let go.  It is the kernel's struct rcu_sync with rename_lock
+# next to it, one to a super block.  -DDC_SB_LANE puts one load into a rename
+# and nothing else.  Two things use it:
+#
+#   -DDC_MOUNT_LANE (dcache_mount_lane.h), a third arm of the mount count: the
+#     count in the dentry, changed with the lane raised.  A rename with nothing
+#     mounted below takes no lock for it.
+#   DC_SWEEP_EXACT (dcache.h): a sweep that returns everything below its root
+#     once whatever moves, as d_walk() does today with rename_lock.
+#
+# Four harnesses:
+#
+#   repro_lane.c  one interleaving at a time, a thread parked where the engine
+#     calls a hook.
+#   stress_dcache_lane.c  the instant the lane goes up: every mount finds it
+#     down, with the directories above the mountpoint moved flat out, and the
+#     counts are counted again after each.  With -DDC_TEST_HOOKS a move in four
+#     dawdles between its look at the lane and its commit.
+#   stress_dcache_mount.c on this arm: the counts under carriers, racks and
+#     mounters.  Once as for the other arms, where the lane stays up, and once
+#     with pauses, where it comes down between two changes of a count.
+#   stress_dcache_sweep.c with exact sweeps a few milliseconds apart: a sweep
+#     that says it is exact has every fixed object of its root and every file
+#     of every mover, and nothing twice.
+#
+# The builds with a rule taken out, which must FAIL, and the case of
+# repro_lane that tells each:
+#   LANE_NO_GP           raise-waits-for-move  the flag goes up and nobody waits
+#   LANE_MOVE_BLIND      late-move-takes-lock  a move does not look at the flag
+#   LANE_CARRY_NO_RAISE  two-carriers          a move takes a count along under
+#                                              the lock alone
+#   LANE_SWEEP_NO_SEQ    exact-moved-behind    an exact sweep takes its first
+#                                              pass at its word
+#   MNT_NO_FLAG_CHECK    carrier               a move does not look for a count
+#   MNT_ADD_AFTER        reader-never-short    the count is added after the
+#                                              commit
+#   MNT_SUB_BEFORE       reader-never-short    ... and taken away before it
+#   MNT_MOUNT_SHORT      mount-counts          a mount counts in its parent and
+#                                              no further up
+#   MNT_UNLINK_NO_CHECK  removal-waits         a removal does not look for a
+#                                              count (it ends in freed memory)
+# Under moves: LANE_NO_GP fails stress_dcache_lane; LANE_MOVE_BLIND fails the
+# other two; LANE_CARRY_NO_RAISE fails the counts where the lane comes down;
+# the four MNT_ ones fail the counts as they do on the other arms.
+# LANE_SWEEP_NO_SEQ is out of reach under moves: one run in three sees it.
+#
+# The lane has two arms.  check-lane is for the one raised by a grace period.
+# check-lane-count runs all of the above on the other, -DDC_SB_LANE_COUNT,
+# where a move counts itself in flight before it reads the flag and who raises
+# the flag waits for those counts: no grace period, and the flag comes down at
+# once.  LANE_NO_GP is there the flag raised with no wait for the counts, and
+# one more build must fail:
+#   LANE_LOOK_FIRST      raise-waits-for-move  a move reads the flag and then
+#                                              says that it is in flight
+LANE_EXTRA ?=
+LANE_MUTS_EXTRA ?=
+LANE_DEFS := -DDC_MARK_GEN -DDC_SWEEP -DDC_MOUNT_LANE $(LANE_EXTRA)
+LANE_ARGS ?= 4 6 300 300
+LANE_MOUNT_PAUSE_ARGS ?= 1 3 1 2 1000 1024 8000
+LANE_SWEEP_ARGS ?= 3 2 6 4 150000 2 30000
+LANE_TSAN_ARGS ?= 4 6 60 300
+LANE_SWEEP_TSAN_ARGS ?= 4 3 6 4 6000 20 20000
+LANE_MUT_TIMEOUT ?= 60
+check-lane: repro_lane.c stress_dcache_lane.c stress_dcache_mount.c stress_dcache_sweep.c \
+		repro_sweep.c dcache_bucketlock.c dcache_sb_lane.h dcache_mount_lane.h $(HDRS) | check-lib
+	@echo "== check-lane: one interleaving at a time"
+	@set -e; $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS $(HCPP) -o repro_lane_asan \
+	  repro_lane.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./repro_lane_asan) || \
+	  { echo "$$out"; echo "check-lane: FAIL (repro_lane)"; exit 1; }; \
+	echo "$$out" | tail -1
+	@set -e; for arm in "LANE_NO_GP:raise-waits-for-move" \
+	    "LANE_MOVE_BLIND:late-move-takes-lock" "LANE_CARRY_NO_RAISE:two-carriers" \
+	    "LANE_SWEEP_NO_SEQ:exact-moved-behind" "MNT_NO_FLAG_CHECK:carrier" \
+	    "MNT_ADD_AFTER:reader-never-short" "MNT_SUB_BEFORE:reader-never-short" \
+	    "MNT_MOUNT_SHORT:mount-counts" "MNT_UNLINK_NO_CHECK:removal-waits" \
+	    $(LANE_MUTS_EXTRA); do \
+	  mut=$${arm%%:*}; which=$${arm#*:}; \
+	  echo "== check-lane MUST-FAIL control: $$mut in $$which"; \
+	  $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS -DDC_TEST_$$mut $(HCPP) \
+	    -o repro_lane_mut_$$mut repro_lane.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	  if out=$$(timeout $(LANE_MUT_TIMEOUT) ./repro_lane_mut_$$mut $$which 2>&1); then \
+	    echo "$$out" | grep -E 'FAIL' | sed 's/^ */  /'; \
+	  elif echo "$$out" | grep -q 'AddressSanitizer'; then \
+	    echo "  (failed, on freed memory)"; \
+	  else \
+	    echo "$$out"; echo "check-lane: MUTANT $$mut PASSED $$which -- the case is vacuous"; exit 1; \
+	  fi; \
+	done
+	@echo "== check-lane: the sweep's own cases, with the lane compiled in"
+	@set -e; $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS $(HCPP) -o repro_sweep_lane_asan \
+	  repro_sweep.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./repro_sweep_lane_asan) || \
+	  { echo "$$out"; echo "check-lane: FAIL (repro_sweep)"; exit 1; }; \
+	echo "$$out" | tail -1
+	@echo "== check-lane: the lane going up under moves ($(LANE_ARGS))"
+	@set -e; $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS $(HCPP) -o stress_lane_asan \
+	  stress_dcache_lane.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./stress_lane_asan $(LANE_ARGS)) || \
+	  { echo "$$out"; echo "check-lane: FAIL (stress_dcache_lane)"; exit 1; }; \
+	echo "$$out" | grep -E '^(the lane|RESULT)'
+	@echo "== check-lane MUST-FAIL control under moves: LANE_NO_GP"
+	@set -e; $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS -DDC_TEST_LANE_NO_GP $(HCPP) \
+	  -o stress_lane_mut_LANE_NO_GP stress_dcache_lane.c dcache_bucketlock.c \
+	  $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	if out=$$(timeout $(LANE_MUT_TIMEOUT) ./stress_lane_mut_LANE_NO_GP $(LANE_ARGS) 2>/dev/null); then \
+	  echo "check-lane: MUTANT LANE_NO_GP PASSED -- the harness is vacuous"; exit 1; \
+	fi; \
+	echo "$$out" | grep -E '^(WRONG|RESULT)'
+	@set -e; $(CC) $(ASANFLAGS) $(MOUNT_HOLD) $(LANE_DEFS) $(HCPP) -o stress_lane_mount_asan \
+	  stress_dcache_mount.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	for args in "$(MOUNT_ARGS)" "$(MOUNT_MANY_ARGS)" "$(LANE_MOUNT_PAUSE_ARGS)"; do \
+	  echo "== check-lane: the counts under moves ($$args)"; \
+	  out=$$(timeout $(SHARED_TIMEOUT) ./stress_lane_mount_asan $$args) || \
+	    { echo "$$out"; echo "check-lane: FAIL (stress_dcache_mount: $$args)"; exit 1; }; \
+	  echo "$$out" | grep -E '^(the lane|RESULT)'; \
+	done
+	@set -e; for arm in "LANE_MOVE_BLIND:$(MOUNT_ARGS)" "MNT_NO_FLAG_CHECK:$(MOUNT_ARGS)" \
+	    "MNT_ADD_AFTER:$(MOUNT_ARGS)" "MNT_SUB_BEFORE:$(MOUNT_ARGS)" \
+	    "MNT_MOUNT_SHORT:$(MOUNT_ARGS)" \
+	    "LANE_CARRY_NO_RAISE:$(LANE_MOUNT_PAUSE_ARGS)"; do \
+	  mut=$${arm%%:*}; args=$${arm#*:}; \
+	  echo "== check-lane MUST-FAIL control under moves: $$mut"; \
+	  $(CC) $(ASANFLAGS) $(MOUNT_HOLD) $(LANE_DEFS) -DDC_TEST_$$mut $(HCPP) \
+	    -o stress_lane_mount_mut_$$mut stress_dcache_mount.c dcache_bucketlock.c \
+	    $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	  if out=$$(timeout $(LANE_MUT_TIMEOUT) ./stress_lane_mount_mut_$$mut $$args 2>/dev/null); then \
+	    echo "check-lane: MUTANT $$mut PASSED -- the harness is vacuous"; exit 1; \
+	  fi; \
+	  echo "$$out" | grep -E '^WRONG' || echo "  (failed with no verdict)"; \
+	done
+	@echo "== check-lane: exact sweeps under movers ($(LANE_SWEEP_ARGS))"
+	@set -e; $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS $(HCPP) -o stress_lane_sweep_asan \
+	  stress_dcache_sweep.c dcache_bucketlock.c $(LDFLAGS) $(LDLIBS); \
+	out=$$(timeout $(SHARED_TIMEOUT) ./stress_lane_sweep_asan $(LANE_SWEEP_ARGS)) || \
+	  { echo "$$out"; echo "check-lane: FAIL (stress_dcache_sweep)"; exit 1; }; \
+	echo "$$out" | grep -E '^(said to be exact|the lane|RESULT)'
+	@echo "== check-lane MUST-FAIL control under movers: LANE_MOVE_BLIND"
+	@set -e; $(CC) $(ASANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS -DDC_TEST_LANE_MOVE_BLIND $(HCPP) \
+	  -o stress_lane_sweep_mut_LANE_MOVE_BLIND stress_dcache_sweep.c dcache_bucketlock.c \
+	  $(LDFLAGS) $(LDLIBS) 2>/dev/null; \
+	if out=$$(timeout $(LANE_MUT_TIMEOUT) ./stress_lane_sweep_mut_LANE_MOVE_BLIND $(LANE_SWEEP_ARGS) 2>/dev/null); then \
+	  echo "check-lane: MUTANT LANE_MOVE_BLIND PASSED -- the harness is vacuous"; exit 1; \
+	fi; \
+	echo "$$out" | grep -E '^(MISSED, exact|TWICE, exact)'
+	@echo "check-lane: PASS"
+
+check-lane-tsan: stress_dcache_lane.c stress_dcache_mount.c stress_dcache_sweep.c \
+		dcache_bucketlock.c dcache_sb_lane.h dcache_mount_lane.h $(HDRS) | check-lib
+	@test -f "$(URCU_TSAN_LIB)/liburcu-qsbr.so" || { \
+	  echo "ERROR: TSAN liburcu not found at $(URCU_TSAN_LIB) -- see the recipe"; \
+	  echo "       in the stress-tsan comment in this Makefile."; exit 1; }
+	$(CC) $(TSANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS $(KEEPID) $(TSAN_SLAB_CPP) \
+	  -I$(URCU_TSAN_INC) -I. -o stress_lane_tsan stress_dcache_lane.c \
+	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
+	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_lane_tsan $(LANE_TSAN_ARGS)
+	$(CC) $(TSANFLAGS) $(MOUNT_HOLD) $(LANE_DEFS) $(KEEPID) $(TSAN_SLAB_CPP) \
+	  -I$(URCU_TSAN_INC) -I. -o stress_lane_mount_tsan stress_dcache_mount.c \
+	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
+	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_lane_mount_tsan 4 3 1 2 5000
+	$(CC) $(TSANFLAGS) $(LANE_DEFS) -DDC_TEST_HOOKS $(KEEPID) $(TSAN_SLAB_CPP) \
+	  -I$(URCU_TSAN_INC) -I. -o stress_lane_sweep_tsan stress_dcache_sweep.c \
+	  dcache_bucketlock.c -L$(URCU_TSAN_LIB) -Wl,-rpath,$(URCU_TSAN_LIB) $(LDLIBS)
+	TSAN_OPTIONS="halt_on_error=0 history_size=4" ./stress_lane_sweep_tsan $(LANE_SWEEP_TSAN_ARGS)
+
+check-lane-count:
+	@$(MAKE) --no-print-directory check-lane LANE_EXTRA=-DDC_SB_LANE_COUNT \
+	  LANE_MUTS_EXTRA="LANE_LOOK_FIRST:raise-waits-for-move"
+
+check-lane-count-tsan:
+	@$(MAKE) --no-print-directory check-lane-tsan LANE_EXTRA=-DDC_SB_LANE_COUNT
 
 # An exchange's two names exist before AND after its commit, so a lockless
 # lookup of either must never come back ABSENT.  Two detectors, because each is
@@ -1601,4 +1854,5 @@ clean:
 	  stress_dcache_dirs_bucketlock_tsan \
 	  bench_dcache_churn_seqlock bench_dcache_churn_txn bench_dcache_churn_txn_pernode \
 	  bench_dcache_churn_txn_mark stress_shared_* repro_delete_fold_mark repro_delete_fold_bl stress_rmdir_* \
-	  stress_scan_* repro_scan_* stress_mount_* repro_mount_*
+	  stress_scan_* repro_scan_* stress_sweep_* repro_sweep_* stress_mount_* repro_mount_* \
+	  stress_lane_* repro_lane_*

@@ -58,10 +58,17 @@
  * after the fact.
  *
  * ./stress_dcache_mount [carriers [shufflers [mounters [readers [moves
- *                        [find-every]]]]]]
+ *                        [find-every [pause-us]]]]]]]
  *
  * find-every: a reader calls dc_mount_find() once in so many rounds (1024; 0
  * for never).
+ *
+ * pause-us: for the lane (-DDC_MOUNT_LANE, dcache_mount_lane.h), where who
+ * changes a count raises the lane of the super block and every move takes its
+ * lock meanwhile.  The carriers, the mounters and the thread that counts again
+ * stay away that long on average between two operations, so that the lane
+ * comes down and goes up again with the shufflers' moves under way.  0, the
+ * default: the lane stays up from one end to the other.
  *
  * Without -DDC_MOUNT_COUNT it builds too, mounts nothing and checks nothing:
  * the same moves, for what they cost without the count.
@@ -99,6 +106,12 @@ static int g_ncar, g_nshuf, g_nmnt, g_nread;
 static long g_moves;
 static int g_nin;			/* carriers of kind "in" */
 static unsigned long g_find_every = 1024; /* reads between two dc_mount_find() */
+/*
+ * With the lane (dcache_mount_lane.h): who changes a count stays away for as
+ * long as this on average, in microseconds, between two operations, so that
+ * the lane comes down and goes up again with moves under way.
+ */
+static unsigned long g_pause_us;
 static int g_stop;
 static unsigned long g_errs;
 
@@ -282,11 +295,23 @@ static int pick_place(struct rng *r, int kind)
 	return pick_fixed(r, kind);
 }
 
+/* Between two operations of who changes a count: see g_pause_us. */
+static void pause_off_line(uint64_t *state)
+{
+	if (!g_pause_us)
+		return;
+	*state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+	rcu_thread_offline();
+	usleep((useconds_t) ((*state >> 33) % (2 * g_pause_us)));
+	rcu_thread_online();
+}
+
 static void *carrier_thread(void *arg)
 {
 	struct carrier *c = arg;
 	struct tstat *st = &g_stat[c->c];
 	struct rng r = { 0x9e3779b97f4a7c15ULL * (uint64_t) (c->c + 1) };
+	uint64_t pause_state = 0x51ed270b7f4a7c15ULL * (uint64_t) (c->c + 1);
 	char from[256], to[256];
 	long n;
 
@@ -335,6 +360,7 @@ static void *carrier_thread(void *arg)
 		uatomic_store(&c->cur, DST(c->loc[c->mounted], c->mounted,
 					   c->alt[c->mounted]), CMM_RELAXED);
 		dc_quiescent();
+		pause_off_line(&pause_state);
 	}
 	dc_unregister_thread();
 	return NULL;
@@ -417,6 +443,7 @@ static void *mounter_thread(void *arg)
 	struct mounter *m = arg;
 	struct tstat *st = &g_stat[2 * MAXT + m->m];
 	struct rng r = { 0xc4ceb9fe1a85ec53ULL * (uint64_t) (m->m + 1) };
+	uint64_t pause_state = 0x2545f4914f6cdd1dULL * (uint64_t) (m->m + 1);
 	char path[256];
 	struct dc_path p;
 
@@ -436,6 +463,7 @@ static void *mounter_thread(void *arg)
 			must(ret, m->mounted[f] ? "umount" : "mount", path);
 		}
 		dc_quiescent();
+		pause_off_line(&pause_state);
 	}
 	dc_unregister_thread();
 	return NULL;
@@ -551,7 +579,8 @@ static void *reader_thread(void *arg)
 }
 
 /* dc_mount_check() can run with everything else: see dcache.h. */
-#if defined(DC_TEST_MNT_CHECK_ONLINE) || defined(DC_MOUNT_INLINE)
+#if defined(DC_TEST_MNT_CHECK_ONLINE) || defined(DC_MOUNT_INLINE) || \
+    defined(DC_MOUNT_LANE)
 # define CHECK_ONLINE 1
 #endif
 
@@ -573,7 +602,7 @@ static void *checker_thread(void *arg)
 		g_checks++;
 		dc_quiescent();
 		rcu_thread_offline();
-		usleep(200);
+		usleep(g_pause_us ? (useconds_t) (4 * g_pause_us) : 200);
 		rcu_thread_online();
 	}
 	dc_unregister_thread();
@@ -625,10 +654,12 @@ int main(int argc, char **argv)
 	g_moves = argc > 5 ? atol(argv[5]) : 30000;
 	if (argc > 6)
 		g_find_every = strtoul(argv[6], NULL, 0);
+	if (argc > 7)
+		g_pause_us = strtoul(argv[7], NULL, 0);
 	if (g_ncar < 1 || g_ncar > MAXT || g_nshuf < 0 || g_nshuf > MAXT ||
 	    g_nmnt < 0 || g_nmnt > MAXT || g_nread < 0 || g_nread > MAXT) {
 		fprintf(stderr, "usage: %s [carriers [shufflers [mounters "
-			"[readers [moves [find-every]]]]]]\n", argv[0]);
+			"[readers [moves [find-every [pause-us]]]]]]]\n", argv[0]);
 		return 2;
 	}
 #ifndef DC_MOUNT_COUNT
@@ -793,13 +824,30 @@ int main(int argc, char **argv)
 	 * taken away after, it is what a reader may find for the length of one
 	 * operation, and is said, not held against it.
 	 */
-	if (!strcmp(dc_mount_arm(), "inline")) {
+	if (!strcmp(dc_mount_arm(), "inline") || !strcmp(dc_mount_arm(), "lane")) {
 		printf("too high, as it may be while a rename is under way: "
 		       "/in %lu, / %lu of the reads\n", g_high_in, g_high_root);
 	} else {
 		g_bad_in += g_high_in;
 		g_bad_root += g_high_root;
 	}
+#ifdef DC_SB_LANE
+	{
+		struct dc_sb_lane_stats ls;
+
+		dc_sb_lane_stats(g_dc, &ls);
+		printf("the lane: raised %lu times, %lu of them from down; %lu "
+		       "attempts of moves took its lock; %lu moves raised it "
+		       "and began again; %lu searches under the lock\n",
+		       ls.raises, ls.waited, ls.slow, ls.restarts,
+		       ls.finds_locked);
+		if (g_pause_us && (ls.waited < 10 || !ls.restarts)) {
+			printf("VACUOUS: the lane did not come down and go up "
+			       "again, or no move raised it\n");
+			bad = 1;
+		}
+	}
+#endif
 	printf("WRONG: /in %lu, /quiet %lu, / %lu, find %lu, check %lu, "
 	       "found and not counted %lu\n", g_bad_in, g_bad_quiet,
 	       g_bad_root, g_bad_find, g_bad_check, g_bad_under);

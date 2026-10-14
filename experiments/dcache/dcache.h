@@ -594,6 +594,82 @@ struct dc_scan_stats {
 void dc_scan_stats(struct dcache *dc, struct dc_scan_stats *st);
 
 /*
+ * ---- the sweep: what is below a directory, as far as it can tell ----------
+ *
+ * The kernel's d_walk() once the search for a mountpoint has left it (the
+ * mount count, below): the two passes of shrink_dcache_parent() and the check
+ * of an unmount.  What it may not do is come out of a directory into another
+ * one than it went in from, which is what d_walk() watches rename_lock for: it
+ * keeps no stack, and goes back up through the parent that the directory has
+ * when it leaves.
+ *
+ * dc_sweep() is that walk without the lock.  It writes into @ids the id of
+ * each positive object it finds below the directory at @root, as dc_scan()
+ * does, and returns how many; -ENOENT, -ENOSPC.  Under RCU alone, in one
+ * read-side section; no move tells it anything, and it tells no move anything.
+ *
+ * THE RULE.  A directory that was moved wears a shell until its fold, and the
+ * fold comes a grace period after the move.  So a directory that wears no
+ * shell when the sweep leaves it was not moved since the sweep began: its
+ * parent is the one the sweep came down from, and the sweep goes on.  One that
+ * wears a shell may have been, and the sweep STOPS there: it returns what it
+ * has, and says so in @res.
+ *
+ * WHAT IT PROMISES.
+ *   - A sweep that did not stop never left the root: each object it reports
+ *     was below the root at an instant during the call.
+ *   - A sweep that did not stop, and went into every directory, reports each
+ *     object whose path from the root no rename, move or exchange changed
+ *     during the call.  With nothing else running and every fold done, that is
+ *     every object below the root, once each.
+ *   - It ends, whatever moves.
+ * And what it does not: an object that is moved during the call may be left
+ * out though it stayed below the root, as dc_scan()'s soft arm leaves it out.
+ * A sweep that stopped may also have reported what was put, after it moved,
+ * into the directory it stopped in.
+ *
+ * A shell says that the directory was moved or renamed within a grace period
+ * or so, not that it was moved under this sweep: a sweep stops at a directory
+ * that was renamed shortly before it began.  With DC_SWEEP_SKIP in @how it
+ * does not go into a directory that wears a shell; what is below is left out,
+ * the sweep goes on, and then it stops only where a directory was renamed or
+ * moved while it was in it.
+ *
+ * This is the pass that d_walk() makes with no lock, and no more.  Where the
+ * kernel's finds that a rename went by it goes again with rename_lock held;
+ * a caller here that needs the whole of the subtree has the lane for that.
+ *
+ * WITH THE LANE (-DDC_SB_LANE, below).  DC_SWEEP_EXACT in @how raises the lane
+ * of the super block for the call, so that every move takes its lock.  A pass
+ * during which the sequence of that lock did not change met no move; failing
+ * that the sweep goes again with the lock held, where nothing moves, and that
+ * pass goes into every directory and does not stop.  What it returns then is
+ * every object below the root at one instant, once each, as far as renames,
+ * moves and exchanges go: what is created or removed meanwhile may be in it or
+ * not.  @res says so in ->exact, also for a sweep that did not ask and found
+ * the lane up from one end to the other.  The caller holds nothing that RCU
+ * protects across it.  -ENOSYS without the lane.
+ *
+ * Only the bucket lock engine, with -DDC_SWEEP, which compiles nothing into a
+ * rename.  repro_sweep.c and stress_dcache_sweep.c are its harnesses (make
+ * check-sweep).
+ */
+#define DC_SWEEP_SKIP	1U	/* stay out of a directory that wears a shell */
+#define DC_SWEEP_EXACT	2U	/* with the lane raised: every object, once */
+struct dc_sweep_res {
+	int stopped;		/* it left a directory that wore a shell */
+	uint64_t stopped_at;	/* that directory, if so */
+	unsigned long dirs;	/* directories whose list it read, the root too */
+	unsigned long skipped;	/* directories it stayed out of */
+	int exact;		/* no move was made below the root meanwhile */
+	int passes;		/* 2: it went again under the lock of the lane */
+};
+long dc_sweep(struct dcache *dc, const struct dc_path *root, uint64_t *ids,
+	      long cap, unsigned int how, struct dc_sweep_res *res);
+/* Test-only (-DDC_TEST_HOOKS): does a shell name the object at @p?  -ENOENT. */
+int dc_test_shelled(struct dcache *dc, const struct dc_path *p);
+
+/*
  * ---- the mount count: is there a mountpoint below this one ----------------
  *
  * What the kernel's d_invalidate() and path_has_submounts() ask of d_walk(),
@@ -635,8 +711,16 @@ void dc_scan_stats(struct dcache *dc, struct dc_scan_stats *st);
  * never short and, for the length of one operation, may be too high.  There
  * dc_mount_count() returns a count that was not below the true one at an
  * instant during the call, and dc_mount_check() runs with everything else.
+ *
+ * -DDC_MOUNT_LANE is a third, dcache_mount_lane.h: the count in the dentry
+ * again, and no lock of its own.  Who changes a count raises the lane of the
+ * super block (below), so that nothing moves meanwhile.  dc_mount(),
+ * dc_umount(), dc_mount_check(), and a rename or an exchange that takes a
+ * count to another directory, may wait for a grace period: the caller holds
+ * nothing that RCU protects across them.  So may dc_mount_find(), which looks
+ * under RCU alone a few times first.
  */
-#if defined(DC_MOUNT_INLINE) && !defined(DC_MOUNT_COUNT)
+#if (defined(DC_MOUNT_INLINE) || defined(DC_MOUNT_LANE)) && !defined(DC_MOUNT_COUNT)
 # define DC_MOUNT_COUNT 1
 #endif
 int dc_mount(struct dcache *dc, const struct dc_path *path);
@@ -656,6 +740,52 @@ struct dc_mount_stats {
 	unsigned long waits, counts;
 };
 void dc_mount_stats(struct dcache *dc, struct dc_mount_stats *st);
+
+/*
+ * ---- the lane of a super block: a lock that a move takes when asked -------
+ *
+ * What the kernel has rename_lock for, taken by a rename only while somebody
+ * needs the renames of that super block held still.  A struct dcache is one
+ * super block.  A rename or an exchange reads a flag, in the section of its
+ * commit: down, it takes no lock; up, it takes the lock of the lane.  Who
+ * needs the moves held still raises the flag and waits for a grace period,
+ * after which every move is behind the lock; the flag comes down a grace
+ * period after the last of them let go.  See dcache_sb_lane.h.  Only the
+ * bucket lock engine, with -DDC_SB_LANE; -DDC_MOUNT_LANE and DC_SWEEP_EXACT
+ * are what use it, and repro_lane.c and stress_dcache_lane.c its harnesses
+ * (make check-lane).
+ *
+ * dc_sb_lane_raise() and dc_sb_lane_lower() are for the harnesses: the lane
+ * raised as an operation raises it, and let go.  The caller holds nothing that
+ * RCU protects across the first.
+ *
+ * Two arms, which dc_sb_lane_arm() names.  "gp": who raises the flag waits for
+ * a grace period, and the flag comes down a grace period after the last let
+ * go.  "count" (-DDC_SB_LANE_COUNT): a move counts itself in flight before it
+ * reads the flag, who raises the flag waits for those counts to be zero, and
+ * the flag comes down at once.  No grace period, so nothing above passes
+ * through a quiescent state for the lane's sake, and the lane can be raised
+ * where one cannot sleep; a move writes its own counter twice for it.
+ */
+#if (defined(DC_MOUNT_LANE) || defined(DC_SB_LANE_COUNT)) && !defined(DC_SB_LANE)
+# define DC_SB_LANE 1
+#endif
+struct dc_sb_lane_stats {
+	unsigned long raises;	/* times it was raised */
+	unsigned long waited;	/* of those, how many waited for a grace period */
+	unsigned long slow;	/* attempts of moves that took the lock */
+	unsigned long restarts;	/* moves that raised it, and began again */
+	unsigned long sweeps_locked;	/* sweeps that went again under the lock */
+	unsigned long finds_locked;	/* searches for a mountpoint that did */
+	int up;			/* it is up now */
+};
+const char *dc_sb_lane_arm(void);
+void dc_sb_lane_raise(struct dcache *dc);
+void dc_sb_lane_lower(struct dcache *dc);
+void dc_sb_lane_stats(struct dcache *dc, struct dc_sb_lane_stats *st);
+/* Test-only (-DDC_TEST_HOOKS): the lock of the lane, as an operation holds it. */
+void dc_test_sb_lane_lock(struct dcache *dc);
+void dc_test_sb_lane_unlock(struct dcache *dc);
 
 /* ---- engine-independent path/qstr helpers (pure, inline) ---------------- */
 

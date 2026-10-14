@@ -83,6 +83,22 @@ static inline void dc_ts_poison_set(void *slot, void *want, void *got);
 #include <urcu/rcuhlist.h>		/* the counts, hashed by dentry */
 #endif
 #endif
+#if defined(DC_MOUNT_LANE) && defined(DC_MOUNT_INLINE)
+# error "DC_MOUNT_LANE and DC_MOUNT_INLINE are two arms of the mount count"
+#endif
+#if (defined(DC_MOUNT_LANE) || defined(DC_SB_LANE_COUNT)) && !defined(DC_SB_LANE)
+# define DC_SB_LANE 1		/* who changes a count holds the moves still */
+#endif
+#if defined(DC_MOUNT_LANE) && !defined(DC_MOUNT_COUNT)
+# define DC_MOUNT_COUNT 1
+#endif
+#if defined(DC_MOUNT_INLINE) || defined(DC_MOUNT_LANE)
+# define DC_MOUNT_DENTRY 1	/* the count is in the dentry */
+#endif
+#ifdef DC_SB_LANE
+#include <pthread.h>
+#include <urcu/list.h>
+#endif
 #ifndef DC_NO_LRU
 #include <rseq/rseq.h>			/* phase 3: NUMA node id for LRU sharding */
 #ifdef DC_LRU_MCAS
@@ -93,6 +109,17 @@ static inline void dc_ts_poison_set(void *slot, void *want, void *got);
 #include <urcu/rcu-txn-hlist.h>		/* URCU_TXN_HLIST_TAG / _MARK / is_marked (reused) */
 #include <urcu/rcu-txn-sw.h>		/* bucket lock: single-writer flip-proxy commit */
 #include <urcu/rcu-txn-sw-hlist.h>	/* bucket lock: SW hlist node type + _prepare forms */
+#ifdef DC_SB_LANE
+#include "dcache_sb_lane.h"		/* a lock that a move takes only when asked */
+/* A move is told whether its caller has raised the lane for it. */
+#define DC_LANE_PARAM	, int raised __attribute__((unused))
+#define DC_LANE_ARG(x)	, (x)
+/* What a move returns to be given the lane raised; never handed out. */
+#define DC_NEED_RAISE	(-4096)
+#else
+#define DC_LANE_PARAM
+#define DC_LANE_ARG(x)
+#endif
 /*
  * One build.  The chain-serialization variants (DC_CHAIN_LOCK, DC_CHAIN_SWMW,
  * DC_SWMW_PAD, the DC_CHAIN_FOLDLOCK default) compared ways of serializing the
@@ -169,6 +196,16 @@ void (*dc_test_scan_climb_hook)(uint64_t dir_id);
  * the lists no longer hold (repro_scan.c, for scan_walk()'s walk_entry()).
  */
 void (*dc_test_folded_hook)(void);
+/*
+ * Test-only rendezvous for dc_sweep() (repro_sweep.c), given the id of the
+ * directory that the sweep is leaving: when it has seen no shell on it, and
+ * before it reads where the directory is and what follows it.
+ */
+void (*dc_test_sweep_up_hook)(uint64_t dir_id);
+#define DC_TEST_SWEEP_UP_HOOK(dir)	do {				\
+		if (dc_test_sweep_up_hook)				\
+			dc_test_sweep_up_hook((dir)->d_id);		\
+	} while (0)
 #ifdef DC_MOUNT_COUNT
 /*
  * Test-only, the mount count (dcache_mount.h).  The first is called when an
@@ -185,6 +222,13 @@ void (*dc_test_mnt_moved_hook)(void);
  */
 void (*dc_test_mnt_locked_hook)(void);
 void (*dc_test_mnt_found_hook)(uint64_t id);
+#endif
+#ifdef DC_SB_LANE
+/*
+ * Test-only, the lane (dcache_sb_lane.h): a move has looked at the flag in
+ * this attempt, and has the lock if @slow.  It holds nothing else yet.
+ */
+void (*dc_test_lane_move_hook)(int slow);
 #endif
 /*
  * Test-only rendezvous in a move to another directory (repro_scan.c): with 0
@@ -220,6 +264,7 @@ void (*dc_test_inflight_hook)(void);
 #define DC_TEST_SCAN_DIR_HOOK(dir)	do { } while (0)
 #define DC_TEST_SCAN_CLIMB_HOOK(dir)	do { } while (0)
 #define DC_TEST_SCAN_MOVE_HOOK(locked)	do { } while (0)
+#define DC_TEST_SWEEP_UP_HOOK(dir)	do { } while (0)
 #endif
 
 /*
@@ -325,6 +370,18 @@ static void dc_test_unlink_delay(void)
 # ifndef DC_SCAN
 #  define DC_SCAN 1
 # endif
+#endif
+/*
+ * The sweep, dc_sweep() (dcache.h): d_walk() without rename_lock, for those
+ * who prune.  It stands on what the engine does already and compiles nothing
+ * into a rename.  Not where entries linger: it reads the lists as they are.
+ */
+#if defined(DC_SWEEP) && defined(DC_SCAN_LINGER)
+# error "DC_SWEEP reads plain child lists: not with DC_SCAN_LINGER or DC_SCAN_WALK"
+#endif
+#if defined(DC_TEST_SWEEP_NO_CHECK) || defined(DC_TEST_SWEEP_NO_RECHECK) || \
+    defined(DC_TEST_SWEEP_FOLD_AT_ONCE)
+# define DC_TEST_SWEEP_MUTANT 1
 #endif
 
 struct dentry {
@@ -473,7 +530,7 @@ struct dentry {
 	 * and mnt_freeze() sets it under that lock.  The kernel has d_flags.
 	 */
 	unsigned long d_mnt;
-#ifdef DC_MOUNT_INLINE
+#ifdef DC_MOUNT_DENTRY
 	/*
 	 * The count itself (dcache_mount_inline.h): mountpoints at or below
 	 * this one.  The kernel has room for it in the directory's inode.
@@ -1369,7 +1426,7 @@ unsigned long dc_dbg_hold_raises, dc_dbg_hold_sleeps, dc_dbg_hold_refolds,
  * (rename_gen is written by the counter arms).  dc_create allocates the struct
  * 64-byte aligned.
  */
-#if defined(DC_MOUNT_COUNT) && !defined(DC_MOUNT_INLINE)
+#if defined(DC_MOUNT_COUNT) && !defined(DC_MOUNT_DENTRY)
 /* A bucket of the mount counts (dcache_mount.h), on a line of its own. */
 struct dc_mnt_bkt {
 	struct cds_hlist_head head;
@@ -1466,13 +1523,21 @@ struct dcache {
 	unsigned long scan_fallbacks;
 #endif
 #endif
+#ifdef DC_SB_LANE
+	/* The lane of this super block (dcache_sb_lane.h). */
+	struct sb_lane lane;
+	struct sb_lane_counts lane_counts __attribute__((aligned(64)));
+#endif
 #ifdef DC_MOUNT_COUNT
-#ifdef DC_MOUNT_INLINE
+#ifdef DC_MOUNT_DENTRY
 	/*
-	 * The mount count kept in the dentries (dcache_mount_inline.h): the
-	 * lock of those who change one.  mnt_list is dc_mount_check()'s.
+	 * The mount count kept in the dentries: the lock of those who change
+	 * one (dcache_mount_inline.h; dcache_mount_lane.h has the lane's).
+	 * mnt_list is dc_mount_check()'s.
 	 */
+#ifdef DC_MOUNT_INLINE
 	pthread_mutex_t mnt_lock __attribute__((aligned(64)));
+#endif
 	struct cds_list_head mnt_list;
 	long mnt_sum;				/* all the counts, added up */
 	long mnt_objs __attribute__((aligned(64)));	/* dentries with one */
@@ -1696,8 +1761,13 @@ struct dcache *dc_create(unsigned int nbuckets)
 #endif
 	/* vestigial (pure-SW commits), see struct dcache */
 	urcu_txn_domain_init(&dc->domain);
+#ifdef DC_SB_LANE
+	sb_lane_init(&dc->lane);
+#endif
+#ifdef DC_MOUNT_DENTRY
 #ifdef DC_MOUNT_INLINE
 	pthread_mutex_init(&dc->mnt_lock, NULL);
+#endif
 	CDS_INIT_LIST_HEAD(&dc->mnt_list);
 #elif defined(DC_MOUNT_COUNT)
 	if (posix_memalign((void **) &dc->mnt_bkt, 64,
@@ -1772,6 +1842,9 @@ void dc_destroy(struct dcache *dc)
 #endif
 #ifdef DC_MOUNT_COUNT
 	mnt_destroy(dc);
+#endif
+#ifdef DC_SB_LANE
+	sb_lane_destroy(&dc->lane);
 #endif
 	free_subtree(dc->root);
 	free(dc->buckets);
@@ -3325,7 +3398,9 @@ static int cross_cycle_check(struct dcache *dc, struct dentry *host,
 	return 0;
 }
 
-#ifdef DC_MOUNT_INLINE
+#ifdef DC_MOUNT_LANE
+#include "dcache_mount_lane.h"	/* a count of mountpoints, on the lane */
+#elif defined(DC_MOUNT_INLINE)
 #include "dcache_mount_inline.h" /* a count of mountpoints, in the dentry */
 #elif defined(DC_MOUNT_COUNT)
 #include "dcache_mount.h"	/* a count of mountpoints at or below a dentry */
@@ -3472,7 +3547,8 @@ static int stack_shell(struct dcache *dc,
 		struct dentry *from_parent, const struct qstr *from_name,
 		struct dentry *new_parent, const struct qstr *new_name,
 		int cross_parent,
-		struct dentry **out_shell, struct dentry **out_host)
+		struct dentry **out_shell, struct dentry **out_host
+		DC_LANE_PARAM)
 {
 	struct urcu_txn_sw_hlist_head *from_bucket =
 		bucket_of(dc, from_parent, from_name->hash);
@@ -3488,6 +3564,9 @@ static int stack_shell(struct dcache *dc,
 #endif
 #ifdef DC_MOUNT_COUNT
 	struct mnt_shift ms = MNT_SHIFT_INIT;	/* the counts that go along */
+#endif
+#ifdef DC_SB_LANE
+	struct sb_lane_pass lp = SB_LANE_PASS_INIT;
 #endif
 
 	if (!shell)
@@ -3526,6 +3605,14 @@ static int stack_shell(struct dcache *dc,
 		 * parked writer holds them and stalls the lane -- the discipline the
 		 * pure-SW build could drop because SW has no lane).
 		 */
+#ifdef DC_SB_LANE
+		/* The lane of the super block, read where the commit is. */
+		sb_lane_move_enter(&dc->lane, &lp);
+#ifdef DC_TEST_HOOKS
+		if (dc_test_lane_move_hook)
+			dc_test_lane_move_hook(lp.locked);
+#endif
+#endif
 		urcu_txn_begin(&txn);
 		DC_RENAME_CONFLICT_HINT(&txn);
 
@@ -3668,6 +3755,13 @@ static int stack_shell(struct dcache *dc,
 			urcu_txn_end(&txn);
 			dest_reclaim(dc, neg);	/* dropped for this attempt */
 			neg = NULL;
+#if defined(DC_MOUNT_LANE) && !defined(DC_TEST_LANE_CARRY_NO_RAISE)
+			/* A count to take along: not without the lane. */
+			if (!raised) {
+				ret = DC_NEED_RAISE;
+				goto out_free;
+			}
+#endif
 			ret = mnt_move_begin(dc, &ms, host, from_parent,
 					     new_parent);
 			if (ret)
@@ -3733,6 +3827,9 @@ static int stack_shell(struct dcache *dc,
 #ifdef DC_MOUNT_COUNT
 	mnt_shift_end(dc, &ms);
 #endif
+#ifdef DC_SB_LANE
+	sb_lane_move_exit(&dc->lane, &lp);
+#endif
 	rcu_read_unlock();
 	dest_reclaim(dc, neg);
 #ifdef DC_SCAN_LINGER
@@ -3748,6 +3845,9 @@ static int stack_shell(struct dcache *dc,
 out_free:
 #ifdef DC_MOUNT_COUNT
 	mnt_shift_end(dc, &ms);
+#endif
+#ifdef DC_SB_LANE
+	sb_lane_move_exit(&dc->lane, &lp);
 #endif
 	rcu_read_unlock();
 	dest_reclaim(dc, neg);		/* dropped before an OOM commit */
@@ -3882,8 +3982,13 @@ static void fold_cb(struct rcu_head *rh)
 	fold(n->d_dc, n);
 }
 
+#ifdef DC_SB_LANE
+static int dc_rename_once(struct dcache *dc, const struct dc_path *from,
+			  const struct dc_path *to DC_LANE_PARAM)
+#else
 int dc_rename(struct dcache *dc, const struct dc_path *from,
 	      const struct dc_path *to)
+#endif
 {
 	struct dentry *from_parent, *to_parent, *victim, *host, *shell;
 	const struct qstr *from_name, *to_name;
@@ -3931,7 +4036,7 @@ int dc_rename(struct dcache *dc, const struct dc_path *from,
 	 * is a pure rename -- d_parent unchanged, no ancestry walk.
 	 */
 	ret = stack_shell(dc, from_parent, from_name, to_parent, to_name,
-			  cross, &shell, &host);
+			  cross, &shell, &host DC_LANE_ARG(raised));
 	if (ret)
 		return ret;		/* -ENOMEM / -ENOENT / -EINVAL (loop) */
 
@@ -3942,9 +4047,41 @@ int dc_rename(struct dcache *dc, const struct dc_path *from,
 #ifdef DC_STRESS_DEBUG
 	uatomic_inc(&dc_dbg_renames);
 #endif
+#ifdef DC_TEST_SWEEP_FOLD_AT_ONCE
+	fold(dc, shell);	/* mutation arm: the shell goes with no grace period */
+#else
 	call_rcu(&shell->d_rcu, fold_cb);	/* hands the name back to the host */
+#endif
 	return 0;
 }
+
+#ifdef DC_SB_LANE
+/*
+ * A move that has a count to take to another directory needs the moves held
+ * still (dcache_mount_lane.h), and finds that out with its locks held.  It lets
+ * go of everything and comes back here, which raises the lane and has it begin
+ * again from the paths: the wait is a quiescent state, and what was resolved
+ * before it is no longer held.  The kernel holds references across it.
+ */
+#define DC_LANE_MOVE(dc, call_plain, call_raised)	({			\
+	int ret__ = (call_plain);						\
+										\
+	if (ret__ == DC_NEED_RAISE) {						\
+		uatomic_inc(&(dc)->lane_counts.restarts);			\
+		sb_lane_raise(&(dc)->lane);					\
+		ret__ = (call_raised);						\
+		sb_lane_lower(&(dc)->lane);					\
+	}									\
+	ret__;									\
+})
+
+int dc_rename(struct dcache *dc, const struct dc_path *from,
+	      const struct dc_path *to)
+{
+	return DC_LANE_MOVE(dc, dc_rename_once(dc, from, to, 0),
+			    dc_rename_once(dc, from, to, 1));
+}
+#endif
 
 
 /*
@@ -3956,8 +4093,13 @@ int dc_rename(struct dcache *dc, const struct dc_path *from,
  * every terminal bail abandon()+end(), every retry conflict()+end(), releasing
  * both flags on all paths.
  */
+#ifdef DC_SB_LANE
+static int dc_rename_exchange_once(struct dcache *dc, const struct dc_path *ap,
+				   const struct dc_path *bp DC_LANE_PARAM)
+#else
 int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 		       const struct dc_path *bp)
+#endif
 {
 	struct dentry *pa, *pb, *hosta, *hostb, *sa, *sb;
 #ifdef DC_SCAN_LINGER
@@ -3970,6 +4112,9 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 	int cross, ret;
 #ifdef DC_MOUNT_COUNT
 	struct mnt_shift ms = MNT_SHIFT_INIT;	/* the counts that go along */
+#endif
+#ifdef DC_SB_LANE
+	struct sb_lane_pass lp = SB_LANE_PASS_INIT;
 #endif
 
 	if (ap->ndepth == 0 || bp->ndepth == 0)
@@ -4031,6 +4176,13 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 		enum urcu_txn_status st;
 		int ma = 0, mb = 0, ca, cb;
 
+#ifdef DC_SB_LANE
+		sb_lane_move_enter(&dc->lane, &lp);	/* see stack_shell() */
+#ifdef DC_TEST_HOOKS
+		if (dc_test_lane_move_hook)
+			dc_test_lane_move_hook(lp.locked);
+#endif
+#endif
 		urcu_txn_begin(&txn);
 
 		topa = find_top_rcu(dc, pa, na);
@@ -4163,6 +4315,12 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 			uatomic_and(&hostb->d_moving, ~1UL);
 			urcu_txn_abandon(&txn);	/* not conflict(): as there */
 			urcu_txn_end(&txn);
+#if defined(DC_MOUNT_LANE) && !defined(DC_TEST_LANE_CARRY_NO_RAISE)
+			if (!raised) {
+				ret = DC_NEED_RAISE;
+				goto out_free;
+			}
+#endif
 			ret = mnt_xchg_begin(dc, &ms, hosta, hostb, pa, pb);
 			if (ret)
 				goto out_free;
@@ -4270,12 +4428,20 @@ int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
 #ifdef DC_MOUNT_COUNT
 	mnt_shift_end(dc, &ms);
 #endif
+#ifdef DC_SB_LANE
+	sb_lane_move_exit(&dc->lane, &lp);
+#endif
 	rcu_read_unlock();
 #ifdef DC_STRESS_DEBUG
 	uatomic_add(&dc_dbg_renames, 2);
 #endif
+#ifdef DC_TEST_SWEEP_FOLD_AT_ONCE
+	fold(dc, sa);		/* mutation arm: see dc_rename() */
+	fold(dc, sb);
+#else
 	call_rcu(&sa->d_rcu, fold_cb);
 	call_rcu(&sb->d_rcu, fold_cb);
+#endif
 #ifdef DC_SCAN_LINGER
 	if (ua) {
 		linger_start(ua);
@@ -4290,6 +4456,9 @@ out_free:
 #ifdef DC_MOUNT_COUNT
 	mnt_shift_end(dc, &ms);
 #endif
+#ifdef DC_SB_LANE
+	sb_lane_move_exit(&dc->lane, &lp);
+#endif
 	rcu_read_unlock();
 	free(sa);
 	free(sb);
@@ -4299,6 +4468,15 @@ out_free:
 #endif
 	return ret;
 }
+
+#ifdef DC_SB_LANE
+int dc_rename_exchange(struct dcache *dc, const struct dc_path *ap,
+		       const struct dc_path *bp)
+{
+	return DC_LANE_MOVE(dc, dc_rename_exchange_once(dc, ap, bp, 0),
+			    dc_rename_exchange_once(dc, ap, bp, 1));
+}
+#endif
 
 /* ---- verification walk (quiescent) ------------------------------------- */
 
@@ -5114,6 +5292,284 @@ void dc_scan_stats(struct dcache *dc, struct dc_scan_stats *st)
 }
 #endif	/* DC_SCAN */
 
+#ifdef DC_SWEEP
+/*
+ * ---- the sweep (dc_sweep(); dcache.h has the contract) --------------------
+ *
+ * The kernel's d_walk(): down through the child lists, and back from a
+ * directory whose list is read through what that directory says of itself,
+ * with nothing noted on the way in.  Of the directory @h that it leaves, the
+ * sweep reads:
+ *
+ *	whether a shell names it	named_top_rcu(h) != h
+ *	the directory it is in		parent_of_rcu(h): d_parent
+ *	what follows it in the list	the link of h itself, which is its
+ *					entry when no shell names it
+ *
+ * A move stores the shell, the parent and the place in the list in one commit,
+ * and the shell stays until the fold, a grace period on.  So no shell, read
+ * after the other two, says that both were read before any move made in this
+ * read-side section: they are of the directory the sweep came down from.  It
+ * looks for the shell before as well, which spares it the rest and is where a
+ * test parks it.  The kernel has locks for this: a move holds the d_lock of
+ * the dentry and of both parents, and d_walk() goes on under the d_lock of
+ * the parent that it read.
+ *
+ * The link of a directory that a shell names is not kept up.  It is where the
+ * directory was before the first of its moves since its last fold, and what
+ * it leads to may be freed: the sweep loads it and, a shell being there, does
+ * not follow it.
+ *
+ * The fold puts the host in the list where its shell was and lets go of the
+ * shell after that: a host that no shell names is in the list.  A directory
+ * that had a shell when the sweep went in and has none when it comes out was
+ * folded meanwhile, and a fold is no move.
+ *
+ * The sweep leans on the fold waiting for a grace period, as the names do
+ * that a lookup reads.  It writes nothing, and reads nothing that it did not
+ * have in hand: the directory it leaves.
+ */
+static inline struct dentry *named_top_rcu(struct dentry *host);
+
+/* Does a shell name @dir, which the sweep is leaving?  @again: the second look. */
+static inline int sweep_shell(struct dentry *dir, int again)
+{
+#if defined(DC_TEST_SWEEP_NO_CHECK)
+	(void) dir;
+	(void) again;
+	return 0;		/* mutation arm: up through the parent it has */
+#elif defined(DC_TEST_SWEEP_NO_RECHECK)
+	return !again && named_top_rcu(dir) != dir;	/* mutation arm: one look */
+#else
+	(void) again;
+	return named_top_rcu(dir) != dir;
+#endif
+}
+
+/*
+ * One pass.  @locked: the lane of the super block is up and its lock is held
+ * (dcache_sb_lane.h), so nothing moves: the pass goes into every directory and
+ * does not stop.
+ */
+static long sweep_pass(struct dcache *dc, const struct dc_path *root,
+		       uint64_t *ids, long cap, unsigned int how,
+		       struct dc_sweep_res *res, int locked)
+{
+	struct dc_sweep_res r = { .stopped = 0 };
+	struct urcu_txn_sw_hlist_node *sn;
+	struct dentry *top, *dir;
+	long n = 0;
+	uint32_t i;
+
+	(void) locked;
+	rcu_read_lock();
+	top = dc->root;
+	for (i = 0; i < root->ndepth && top; i++)
+		top = txn_child_lookup_rcu(dc, top, &root->comp[i]);
+	if (!top) {
+		n = -ENOENT;
+		goto out;
+	}
+	if (!top->d_isdir)
+		goto out;
+	dir = top;
+	r.dirs = 1;
+	DC_TEST_SCAN_DIR_HOOK(dir);
+	sn = bl_hlist_first_rcu(&dir->d_child_head);
+	for (;;) {
+		struct dentry *parent;
+
+		while (sn) {
+			struct dentry *e = sib_dentry(sn);
+			struct dentry *host = host_of_rcu(e);
+
+			if (DC_IS_POSITIVE(host)) {
+				if (n == cap) {
+					n = -ENOSPC;
+					goto out;
+				}
+				ids[n++] = host->d_id;
+			}
+			if (!host->d_isdir) {
+				sn = bl_hlist_next_rcu(sn);
+				continue;
+			}
+			/*
+			 * A shell names it: its entry here is one, or its fold
+			 * is half done and the host has not let go yet.
+			 */
+			if ((how & DC_SWEEP_SKIP) && !locked &&
+			    (e != host || named_top_rcu(host) != host)) {
+				r.skipped++;
+				sn = bl_hlist_next_rcu(sn);
+				continue;
+			}
+			dir = host;
+			r.dirs++;
+			DC_TEST_SCAN_DIR_HOOK(dir);
+			sn = bl_hlist_first_rcu(&dir->d_child_head);
+		}
+
+		/* The list of @dir is read: out of it, if it did not move. */
+		if (dir == top)
+			break;
+#ifdef DC_TEST_SWEEP_MUTANT
+		if (dir == dc->root)
+			break;		/* a wrong way up ends here at the latest */
+#endif
+#ifdef DC_SB_LANE
+		/*
+		 * Nothing moves.  The place of @dir in the list is its shell's
+		 * if one names it, and a fold leaves that place as it is.
+		 */
+		if (locked) {
+			struct dentry *named = named_top_rcu(dir);
+
+			parent = parent_of_rcu(dir);
+			sn = bl_hlist_next_rcu(&named->d_sib);
+			dir = parent;
+			continue;
+		}
+#endif
+		if (sweep_shell(dir, 0))
+			goto stop;
+		DC_TEST_SWEEP_UP_HOOK(dir);
+		parent = parent_of_rcu(dir);
+		sn = bl_hlist_next_rcu(&dir->d_sib);
+		if (sweep_shell(dir, 1))
+			goto stop;
+		dir = parent;
+	}
+out:
+	rcu_read_unlock();
+	*res = r;
+	return n;
+stop:
+	r.stopped = 1;
+	r.stopped_at = dir->d_id;
+	goto out;
+}
+
+/*
+ * With the lane (dcache_sb_lane.h), a pass made while the lane was up for
+ * every move, from one end to the other, and during which the sequence of its
+ * lock did not change, met no move: it is exact, whoever raised the lane.
+ * DC_SWEEP_EXACT raises it, and goes again under the lock if the first pass
+ * was not.  That is d_walk() as it is today, with the lock of the lane for
+ * rename_lock.
+ */
+long dc_sweep(struct dcache *dc, const struct dc_path *root, uint64_t *ids,
+	      long cap, unsigned int how, struct dc_sweep_res *res)
+{
+	struct dc_sweep_res r;
+	long n;
+#ifdef DC_SB_LANE
+	struct sb_lane *l = &dc->lane;
+	unsigned long seq = 0;
+	int up;
+
+	if (how & DC_SWEEP_EXACT)
+		sb_lane_raise(l);	/* a quiescent state: nothing in hand */
+	up = sb_lane_passed(l);
+	if (up)
+		seq = sb_lane_seq(l);
+	n = sweep_pass(dc, root, ids, cap, how, &r, 0);
+	r.passes = 1;
+	if (up && !(seq & 1UL) && n >= 0 && !r.stopped && !r.skipped &&
+	    sb_lane_seq(l) == seq && sb_lane_passed(l))
+		r.exact = 1;
+#ifdef DC_TEST_LANE_SWEEP_NO_SEQ	/* mutation arm: a pass is taken at its word */
+	if ((how & DC_SWEEP_EXACT) && n >= 0 && !r.stopped)
+		r.exact = 1;
+#endif
+	if (how & DC_SWEEP_EXACT) {
+		if (!r.exact && n != -ENOENT) {
+			uatomic_inc(&dc->lane_counts.sweeps_locked);
+			sb_lane_lock(l);
+			n = sweep_pass(dc, root, ids, cap, how, &r, 1);
+			sb_lane_unlock(l);
+			r.passes = 2;
+			r.exact = n >= 0;
+		}
+		sb_lane_lower(l);
+	}
+#else
+	if (how & DC_SWEEP_EXACT)
+		return -ENOSYS;		/* nothing holds the moves still */
+	n = sweep_pass(dc, root, ids, cap, how, &r, 0);
+	r.passes = 1;
+#endif
+	if (res)
+		*res = r;
+	return n;
+}
+
+#ifdef DC_TEST_HOOKS
+int dc_test_shelled(struct dcache *dc, const struct dc_path *p)
+{
+	struct dentry *d;
+	uint32_t i;
+	int ret;
+
+	rcu_read_lock();
+	d = dc->root;
+	for (i = 0; i < p->ndepth && d; i++)
+		d = txn_child_lookup_rcu(dc, d, &p->comp[i]);
+	ret = d ? named_top_rcu(d) != d : -ENOENT;
+	rcu_read_unlock();
+	return ret;
+}
+#endif
+#endif	/* DC_SWEEP */
+
+#ifdef DC_SB_LANE
+/* ---- the lane of the super block, for the harnesses ---------------------- */
+
+void dc_sb_lane_raise(struct dcache *dc)
+{
+	sb_lane_raise(&dc->lane);
+}
+
+void dc_sb_lane_lower(struct dcache *dc)
+{
+	sb_lane_lower(&dc->lane);
+}
+
+const char *dc_sb_lane_arm(void)
+{
+	return sb_lane_arm();
+}
+
+void dc_sb_lane_stats(struct dcache *dc, struct dc_sb_lane_stats *st)
+{
+	struct sb_lane *l = &dc->lane;
+
+	pthread_mutex_lock(&l->st_lock);
+	st->raises = l->raises;
+	st->waited = l->waited;
+	st->up = l->state != SBL_IDLE;
+	pthread_mutex_unlock(&l->st_lock);
+	st->slow = uatomic_load(&l->slow, CMM_RELAXED);
+	st->restarts = uatomic_load(&dc->lane_counts.restarts, CMM_RELAXED);
+	st->sweeps_locked = uatomic_load(&dc->lane_counts.sweeps_locked,
+					 CMM_RELAXED);
+	st->finds_locked = uatomic_load(&dc->lane_counts.finds_locked,
+					CMM_RELAXED);
+}
+
+#ifdef DC_TEST_HOOKS
+void dc_test_sb_lane_lock(struct dcache *dc)
+{
+	sb_lane_lock(&dc->lane);
+}
+
+void dc_test_sb_lane_unlock(struct dcache *dc)
+{
+	sb_lane_unlock(&dc->lane);
+}
+#endif
+#endif	/* DC_SB_LANE */
+
 /* ---- reverse walk (dentry_path_raw) ------------------------------------- */
 
 /*
@@ -5227,7 +5683,9 @@ int dc_dentry_path(struct dcache *dc, const struct dentry *d,
 
 #ifdef DC_MOUNT_COUNT
 #define DCACHE_MOUNT_OPS
-#ifdef DC_MOUNT_INLINE
+#ifdef DC_MOUNT_LANE
+#include "dcache_mount_lane.h"
+#elif defined(DC_MOUNT_INLINE)
 #include "dcache_mount_inline.h"
 #else
 #include "dcache_mount.h"	/* the operations: after everything they use */
