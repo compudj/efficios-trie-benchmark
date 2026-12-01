@@ -176,10 +176,27 @@ struct bench_engine {
 extern int bench_nr_writers;
 extern __thread int bench_writer_id;
 
+/*
+ * BENCH_ZIPF=<skew> picks the churn keys with a Zipf distribution instead
+ * of a uniform one, within each writer's own slice.  BENCH_ZIPF_MODE:
+ *   key    -- one Zipf rank over the writer's slice (the default).  The
+ *             keys are in random order, so the hot keys are spread over
+ *             the domains.
+ *   domain -- a Zipf rank over the N_DOMAINS domains (rank 0 is the first
+ *             of dns_domains), then a Zipf rank over the writer's keys in
+ *             that domain.  The writers then meet under a few domains.
+ * Set up by bench_zipf_init(), after BENCH_WRITERS is known.
+ */
+extern int bench_zipf_mode;	/* 0: uniform, 1: key, 2: domain */
+void bench_zipf_init(void);
+unsigned int bench_zipf_pick(uint64_t *seed);
+
 static inline unsigned int bench_churn_pick(uint64_t *seed)
 {
 	unsigned int n = (unsigned int) bench_nr_writers;
 
+	if (bench_zipf_mode)
+		return bench_zipf_pick(seed);
 	return (unsigned int) bench_writer_id +
 		n * (unsigned int) (xorshift64(seed) % (CHURN_KEYS / n));
 }

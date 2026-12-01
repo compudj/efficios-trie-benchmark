@@ -71,7 +71,7 @@ static pthread_mutex_t g_ft_mutex = PTHREAD_MUTEX_INITIALIZER;
  * has always taken it (uncontended).
  *
  * Built with -DBENCH_FT_WRITER_STRATEGY, against a liburcu that has the
- * writer-strategy API (cds_ft_group_attr_set_writer_strategy):
+ * writer-strategy API (cds_ft_group_attr_set_writer_sync):
  * BENCH_FT_WRITER=fine|coarse|external-sync picks the trie's strategy
  * (default: the library's, fine), and BENCH_WRITERS > 1 is supported -- the
  * mutex is then taken only for external-sync, whose contract asks the
@@ -79,7 +79,7 @@ static pthread_mutex_t g_ft_mutex = PTHREAD_MUTEX_INITIALIZER;
  * it the engine is exactly the single-writer one it always was.
  */
 #ifdef BENCH_FT_WRITER_STRATEGY
-static enum cds_ft_writer_strategy g_ft_writer_strategy =
+static enum cds_ft_writer_sync g_ft_writer_strategy =
 	CDS_FT_WRITER_LOCK_FINE;
 #endif
 static int g_ft_writer_mutex = 1;
@@ -169,12 +169,32 @@ static void ft_build(void)
 				fprintf(stderr, "BENCH_FT_WRITER=%s: unknown\n", ws);
 				abort();
 			}
-			if (cds_ft_group_attr_set_writer_strategy(attr,
+			if (cds_ft_group_attr_set_writer_sync(attr,
 					g_ft_writer_strategy) != CDS_FT_STATUS_OK)
 				abort();
 		}
 	}
 #endif
+	/*
+	 * Rank stats (order statistics): BENCH_FT_RANK=1 turns them on.
+	 * BENCH_FT_RANK_DEPTH=L sets an uncounted depth, and
+	 * BENCH_FT_RANK_DYNAMIC=1 the dynamic mode, which demotes hot nodes.
+	 */
+	if (getenv("BENCH_FT_RANK")) {
+		if (cds_ft_group_attr_set_rank_stats(attr, true) != CDS_FT_STATUS_OK)
+			abort();
+		if (getenv("BENCH_FT_RANK_DEPTH") &&
+				cds_ft_group_attr_set_rank_uncounted_depth(attr,
+					(unsigned int) atoi(getenv("BENCH_FT_RANK_DEPTH")))
+					!= CDS_FT_STATUS_OK)
+			abort();
+#ifdef BENCH_FT_RANK_DYNAMIC
+		if (getenv("BENCH_FT_RANK_DYNAMIC") &&
+				cds_ft_group_attr_set_rank_dynamic(attr, true)
+					!= CDS_FT_STATUS_OK)
+			abort();
+#endif
+	}
 	cds_ft_group_attr_set_max_key_len(attr, 256);
 	cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
 	/*
@@ -623,6 +643,13 @@ static void ft_run_reset(void)
 	memset(churn_entries, 0, sizeof(churn_entries));
 }
 
+#ifdef BENCH_FT_RANK_DYNAMIC
+/* Test hooks of liburcu-cds (fractal-trie.c). */
+extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
+#endif
+
 static void ft_cleanup_churn(void)
 {
 	/*
@@ -632,6 +659,17 @@ static void ft_cleanup_churn(void)
 	struct cds_ft_iter *cleanup_iter;
 	/* Back online: ft_build / the previous cleanup left main offline. */
 	rcu_thread_online();
+#ifdef BENCH_FT_RANK_DYNAMIC
+	if (getenv("BENCH_FT_RANK")) {
+		/* What the run demoted, before the drain below. */
+		rcu_read_lock();
+		fprintf(stderr, "RANK demotions=%lu uncounted=%lu demoted=%lu\n",
+			_cds_ft_debug_rank_demotions(g_ft),
+			_cds_ft_debug_rank_uncounted_nodes(g_ft),
+			_cds_ft_debug_rank_demoted_nodes(g_ft));
+		rcu_read_unlock();
+	}
+#endif
 	cds_ft_iter_create(g_ft, &cleanup_iter);
 	pthread_mutex_lock(&g_ft_mutex);
 	for (int i = 0; i < CHURN_KEYS; i++) {

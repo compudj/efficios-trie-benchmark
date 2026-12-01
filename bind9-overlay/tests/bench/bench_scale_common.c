@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <sched.h>
@@ -130,6 +131,139 @@ struct writer_arg {
 
 int bench_nr_writers = 1;
 __thread int bench_writer_id;
+
+int bench_zipf_mode;
+
+/* A Zipf distribution over n ranks, as a cumulative table. */
+struct zipf_dist {
+	unsigned int n;
+	double *cdf;
+	unsigned int *idx;	/* the churn key of each rank */
+};
+
+static struct zipf_dist *zipf_slice;	/* [writer] */
+static struct zipf_dist zipf_dom;	/* ranks of the domains */
+static struct zipf_dist *zipf_in_dom;	/* [writer * N_DOMAINS + domain] */
+
+static void zipf_build(struct zipf_dist *z, unsigned int n, double skew)
+{
+	double sum = 0;
+	unsigned int i;
+
+	z->n = n;
+	z->cdf = malloc((n ? n : 1) * sizeof(*z->cdf));
+	if (!z->cdf)
+		abort();
+	for (i = 0; i < n; i++) {
+		sum += 1.0 / pow((double) (i + 1), skew);
+		z->cdf[i] = sum;
+	}
+	for (i = 0; i < n; i++)
+		z->cdf[i] /= sum;
+}
+
+/* Return a rank in [0, z->n), drawn from @z.  z->n must not be 0. */
+static unsigned int zipf_draw(const struct zipf_dist *z, uint64_t *seed)
+{
+	double u = (double) (xorshift64(seed) >> 11) * (1.0 / 9007199254740992.0);
+	unsigned int lo = 0, hi = z->n - 1;
+
+	while (lo < hi) {
+		unsigned int mid = lo + (hi - lo) / 2;
+
+		if (z->cdf[mid] >= u)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
+}
+
+/* The domain of churn key @i: the dns_domains entry its key starts with. */
+static int churn_domain(unsigned int i)
+{
+	for (int d = 0; d < N_DOMAINS; d++) {
+		size_t l = strlen(dns_domains[d]);
+
+		if (churn_lens[i] > l && !strncmp(churn_keys[i], dns_domains[d], l) &&
+				churn_keys[i][l] == '.')
+			return d;
+	}
+	abort();
+}
+
+void bench_zipf_init(void)
+{
+	const char *zs = getenv("BENCH_ZIPF");
+	const char *zm = getenv("BENCH_ZIPF_MODE");
+	unsigned int n = (unsigned int) bench_nr_writers;
+	unsigned int per = CHURN_KEYS / n;
+	double skew;
+
+	if (!zs)
+		return;
+	skew = atof(zs);
+	if (!zm || !strcmp(zm, "key"))
+		bench_zipf_mode = 1;
+	else if (!strcmp(zm, "domain"))
+		bench_zipf_mode = 2;
+	else {
+		fprintf(stderr, "BENCH_ZIPF_MODE=%s: unknown\n", zm);
+		abort();
+	}
+	if (bench_zipf_mode == 1) {
+		zipf_slice = calloc(n, sizeof(*zipf_slice));
+		if (!zipf_slice)
+			abort();
+		for (unsigned int w = 0; w < n; w++)
+			zipf_build(&zipf_slice[w], per, skew);
+	} else {
+		zipf_build(&zipf_dom, N_DOMAINS, skew);
+		zipf_in_dom = calloc((size_t) n * N_DOMAINS, sizeof(*zipf_in_dom));
+		if (!zipf_in_dom)
+			abort();
+		for (unsigned int w = 0; w < n; w++) {
+			unsigned int cnt[N_DOMAINS] = { 0 };
+
+			for (unsigned int r = 0; r < per; r++)
+				cnt[churn_domain(w + n * r)]++;
+			for (int d = 0; d < N_DOMAINS; d++) {
+				struct zipf_dist *z = &zipf_in_dom[w * N_DOMAINS + d];
+
+				zipf_build(z, cnt[d], skew);
+				z->idx = malloc((cnt[d] ? cnt[d] : 1) * sizeof(*z->idx));
+				if (!z->idx)
+					abort();
+				z->n = 0;
+			}
+			for (unsigned int r = 0; r < per; r++) {
+				unsigned int i = w + n * r;
+				struct zipf_dist *z =
+					&zipf_in_dom[w * N_DOMAINS + churn_domain(i)];
+
+				z->idx[z->n++] = i;
+			}
+		}
+	}
+	fprintf(stderr, "BENCH_ZIPF: skew %.2f, mode %s, %u writers\n", skew,
+		bench_zipf_mode == 1 ? "key" : "domain", n);
+}
+
+unsigned int bench_zipf_pick(uint64_t *seed)
+{
+	unsigned int w = (unsigned int) bench_writer_id;
+	unsigned int n = (unsigned int) bench_nr_writers;
+
+	if (bench_zipf_mode == 1)
+		return w + n * zipf_draw(&zipf_slice[w], seed);
+	for (;;) {
+		const struct zipf_dist *z = &zipf_in_dom[w * N_DOMAINS +
+			zipf_draw(&zipf_dom, seed)];
+
+		if (z->n)
+			return z->idx[zipf_draw(z, seed)];
+	}
+}
 
 /*
  * Pin worker @cpu (a dense worker index) to a physical core.  Delegates to the
@@ -702,6 +836,7 @@ int bench_scale_main(int argc, char **argv, const struct bench_engine *eng)
 			return 1;
 		}
 	}
+	bench_zipf_init();
 	int writer_slots = no_writer ? 0 : bench_nr_writers;
 	int thread_counts[] = {1, 2, 4, 8, 16, 32, 64, 96, 128, 191, 192, 256, 383};
 	int nr_counts = sizeof(thread_counts) / sizeof(thread_counts[0]);
