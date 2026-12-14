@@ -231,9 +231,27 @@ Takeaways:
 > otherwise. The `qp` rows were measured again on 2026-12-14: median of 3,
 > same pinning. The other rows are from the earlier runs. The `-O3` note
 > above includes `qp`. It was measured with the old harness and not run
-> again. The multi-threaded `bench_scale_qp` inserts stable strings, so its
-> trie is right. But its readers query with the stored pointer too, so its
-> `qp` numbers skip the same compare. It is not changed.
+> again.
+>
+> The multi-threaded `bench_scale_qp` had the string-key flaw too. Its trie
+> was right, but its readers looked up with the pointer which the trie
+> stored. It now inserts its own copy of each key, in one dense
+> `bench_arena` like FT's entries. On 2026-12-14, its `qp` rows in the
+> [mutator](#mutator-throughput-vs-reader-concurrency) and
+> [ordered-iteration](#ordered-iteration-throughput-vs-reader-threads)
+> tables were measured again. The old and the new binary ran interleaved,
+> 3 runs each, and the figures below compare the two. The old binary
+> reproduced the published rows within 6% with 0 and 191 readers and in
+> the iteration table. Between 1 and 64 readers the rwlock points vary
+> more, as the mutator section says. The conclusions of both sections
+> stand. With the fix:
+> - With readers, the qp mutator does 10–42% fewer operations. Each lookup
+>   now also reads the key copy, so a batch of lookups would hold the read
+>   lock longer, and the writer waits for that lock. This cause was found
+>   by reading the code, not measured.
+> - With no reader, the mutator is 1–3% slower.
+> - Ordered iteration is 5–14% faster. The cause was not investigated.
+> - RSS grows from 96 to 126 MB, for the key copies.
 
 > **Validation fairness.** Every engine stores its own **copy** of each key
 > (FT/qp/ART/Masstree/ART-OLC in a dense `cds_ft_external_arena`; Judy/Cuckoo
@@ -675,7 +693,7 @@ LD_LIBRARY_PATH=urcu-build/src/.libs BENCH_MUTATOR=1 FT_NO_ORD=1 \
 ```
 
 ![Single-mutator insert throughput vs reader count, log scale: the three rwlock
-engines start fastest (~10M kops/s) then collapse ~3000–5000× the instant one
+engines start fastest (~10M kops/s) then collapse ~4000–5000× the instant one
 reader appears; RCU (ft, b9qp) and the optimistic/ROWEX tries never collapse,
 staying within one order of magnitude out to 191 readers](figures/mutator_insert.png)
 
@@ -691,13 +709,13 @@ staying within one order of magnitude out to 191 readers](figures/mutator_insert
 | `ft`       |   493 |  474|  427 |  366|  239| **RCU** |
 | `b9qp`     |   446 |  438|  346 |  290|  210| **RCU** |
 | `judy`     | 10728 |**2**|   14 |  130|  492| rwlock |
-| `qp`       |  9262 |**3**|   19 |  109|  513| rwlock |
+| `qp`       |  9165 |**2**|   11 |   87|  466| rwlock |
 | `art`      | 10250 |**2**|   11 |  120|  470| rwlock |
 
 **The cliff is the result.** The three **rwlock** engines have the *fastest*
 single-thread mutation (~9–11M ops/s), then **fall off a cliff the instant a
-reader appears** — judy `10728 → 2`, art `10250 → 2`, qp `9262 → 3` kops, a
-~3000–5000× collapse — because the writer-preferring rwlock writer must wait for readers, and
+reader appears** — judy `10728 → 2`, art `10250 → 2`, qp `9165 → 2` kops, a
+~4000–5000× collapse — because the writer-preferring rwlock writer must wait for readers, and
 each reader holds the rdlock across a whole 1000-lookup batch. (The noisy partial
 "recovery" at higher reader counts is scheduling churn in the starved regime, not
 a real trend; the rwlock numbers there are not reproducible point-to-point.)
@@ -708,7 +726,7 @@ Masstree is barely touched (−19% over the whole sweep) and HOTRowex less still
 (−10%); FT halves between 0 and 191 readers (493 → 239) and never starves.
 
 ![Replace and remove throughput from 0 to 191 readers, log-scale dumbbells:
-the rwlock engines lose 13–24×, RCU and the optimistic engines degrade gently;
+the rwlock engines lose 15–24×, RCU and the optimistic engines degrade gently;
 Masstree's in-place replace barely moves and HOTRowex has no
 remove](figures/mutator_replace_remove.png)
 
@@ -724,7 +742,7 @@ remove](figures/mutator_replace_remove.png)
 | `artrowex` |       781 |         756 |     1142 |        982 |
 | `b9qp`     |       464 |         210 |      484 |        221 |
 | `judy`     |     15385 |         769 |     9086 |        404 |
-| `qp`       |     17509 |        1363 |    16431 |       1100 |
+| `qp`       |     17333 |        1190 |    15927 |        936 |
 | `art`      |     15342 |         851 |    12399 |        520 |
 
 Per-op shape follows the mechanism: **Masstree's in-place update makes replace its
@@ -795,7 +813,7 @@ Median of 3, next Mops/s — readers across the top (FT at `ft-txn-integ` @
 | `artolc`   |    14 |   226 |    889 |   2583 | range-into-buffer |
 | `artrowex` |    12 |   198 |    787 |   2258 | range-into-buffer |
 | `judy`     |   5.3 |    88 |    355 |    981 | JSLN cursor (materializes key) |
-| `qp`       |   4.4 |    72 |    298 |    844 | Tnextl cursor (materializes key) |
+| `qp`       |   4.9 |    77 |    306 |    931 | Tnextl cursor (materializes key) |
 
 (`b9qp`'s 192-reader point is a separate `BENCH_THREADS=192` run: libisc caps
 thread ids at 512, which the sweep's cumulative reader count passes there.)

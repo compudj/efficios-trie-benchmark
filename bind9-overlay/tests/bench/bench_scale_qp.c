@@ -10,9 +10,23 @@
 
 #include <stdbool.h>	/* Tbl.h uses bool without including it */
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "Tbl.h"
 
 static Tbl *g_qp;
+
+/*
+ * qp-trie keeps the key pointer passed to Tsetl, not a copy, and its final
+ * compare reads that pointer.  The readers look up with str_keys[], so a
+ * trie built from str_keys[] would compare each query with itself.  Insert
+ * a copy of each key instead: the other engines also store their own copy.
+ * The lookup keys' copies go in one bench_arena, like FT's entries.  Each
+ * churn key gets one copy too.  The trie holds a churn key at most once,
+ * so all its inserts can share that copy.
+ */
+static struct bench_arena qp_key_arena;
+static char *churn_copy[CHURN_KEYS];
 
 /*
  * qp-trie values MUST be 4-byte aligned (low 2 bits clear): the Trie union
@@ -24,9 +38,23 @@ static Tbl *g_qp;
  */
 static void qp_build(void)
 {
+	size_t arena_bytes = 0;
+
 	for (unsigned int i = 0; i < N_KEYS; i++)
-		g_qp = Tsetl(g_qp, str_keys[i], str_lens[i],
+		arena_bytes += str_lens[i] + 1;
+	bench_arena_init(&qp_key_arena, arena_bytes);
+	for (unsigned int i = 0; i < N_KEYS; i++) {
+		char *k = bench_arena_alloc(&qp_key_arena, str_lens[i] + 1, 1);
+
+		memcpy(k, str_keys[i], str_lens[i] + 1);
+		g_qp = Tsetl(g_qp, k, str_lens[i],
 			(void *)(uintptr_t)((i + 1) << 2));
+	}
+	for (unsigned int i = 0; i < CHURN_KEYS; i++) {
+		churn_copy[i] = strdup(churn_keys[i]);
+		if (!churn_copy[i])
+			abort();
+	}
 }
 
 static void qp_reader_batch(void *ctx, uint64_t *seed)
@@ -54,7 +82,7 @@ static void qp_writer_step(void *ctx, uint64_t *seed, unsigned long writes)
 		if (v) {
 			g_qp = Tdell(g_qp, churn_keys[cidx], churn_lens[cidx]);
 		} else {
-			g_qp = Tsetl(g_qp, churn_keys[cidx], churn_lens[cidx],
+			g_qp = Tsetl(g_qp, churn_copy[cidx], churn_lens[cidx],
 				(void *)(uintptr_t)((cidx + 1) << 2));
 		}
 	}
@@ -69,11 +97,11 @@ static void qp_writer_op(void *ctx, int op, unsigned int idx)
 	pthread_rwlock_wrlock(&g_rwlock);
 	switch (op) {
 	case BENCH_OP_INSERT:
-		g_qp = Tsetl(g_qp, churn_keys[idx], churn_lens[idx],
+		g_qp = Tsetl(g_qp, churn_copy[idx], churn_lens[idx],
 			(void *)(uintptr_t)((idx + 1) << 2));
 		break;
 	case BENCH_OP_REPLACE:
-		g_qp = Tsetl(g_qp, churn_keys[idx], churn_lens[idx],
+		g_qp = Tsetl(g_qp, churn_copy[idx], churn_lens[idx],
 			(void *)(uintptr_t)(((idx + 1) << 2) + 0x100));
 		break;
 	case BENCH_OP_REMOVE:
