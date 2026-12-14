@@ -4,7 +4,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,dns,judyl,-,0,0
 1,dns,judysl,200.8,128372,0
 1,dns,judyhs,143.3,144568,0
-1,dns,qp,116.7,182796,0
+1,dns,qp,122.4,184124,0
 1,dns,art,183.9,250684,0
 1,dns,rax,295.2,235860,0
 1,dns,hot,97.8,133624,0
@@ -19,7 +19,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,dict,judyl,-,0,0
 1,dict,judysl,251.7,111504,0
 1,dict,judyhs,120.3,139548,0
-1,dict,qp,126.6,159732,0
+1,dict,qp,131.9,167404,0
 1,dict,art,172.3,219612,0
 1,dict,rax,276.5,209064,0
 1,dict,hot,109.8,123304,0
@@ -34,7 +34,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,paths,judyl,-,0,0
 1,paths,judysl,260.6,124472,0
 1,paths,judyhs,147.9,148048,0
-1,paths,qp,177.5,186256,0
+1,paths,qp,181.2,185760,0
 1,paths,art,219.6,258180,0
 1,paths,rax,312.8,239796,0
 1,paths,hot,74.4,135816,0
@@ -49,7 +49,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,u32d,judyl,11.0,32144,0
 1,u32d,judysl,-,0,0
 1,u32d,judyhs,24.1,36984,0
-1,u32d,qp,12.5,51880,0
+1,u32d,qp,24.0,69152,0
 1,u32d,art,10.7,91112,0
 1,u32d,rax,29.4,90736,0
 1,u32d,hot,19.6,44160,0
@@ -64,7 +64,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,u32s,judyl,37.3,38668,0
 1,u32s,judysl,-,0,0
 1,u32s,judyhs,46.5,40540,0
-1,u32s,qp,12.5,49928,0
+1,u32s,qp,75.0,76748,0
 1,u32s,art,45.6,104964,0
 1,u32s,rax,84.5,125724,0
 1,u32s,hot,49.6,44116,0
@@ -79,7 +79,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,u64d,judyl,11.0,34140,0
 1,u64d,judysl,-,0,0
 1,u64d,judyhs,37.6,42248,0
-1,u64d,qp,13.0,49928,0
+1,u64d,qp,25.0,85476,0
 1,u64d,art,12.4,89092,0
 1,u64d,rax,28.9,92876,0
 1,u64d,hot,19.6,44120,0
@@ -94,7 +94,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 1,u64s,judyl,64.2,43992,0
 1,u64s,judysl,-,0,0
 1,u64s,judyhs,78.1,45992,0
-1,u64s,qp,13.0,49804,0
+1,u64s,qp,81.8,93156,0
 1,u64s,art,47.8,106944,0
 1,u64s,rax,94.2,127628,0
 1,u64s,hot,49.4,46096,0
@@ -109,7 +109,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,dns,judyl,-,0,0
 2,dns,judysl,202.0,128376,0
 2,dns,judyhs,148.2,144560,0
-2,dns,qp,116.6,184760,0
+2,dns,qp,127.9,184236,0
 2,dns,art,188.2,250768,0
 2,dns,rax,296.7,237968,0
 2,dns,hot,97.5,131608,0
@@ -124,7 +124,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,dict,judyl,-,0,0
 2,dict,judysl,248.9,109424,0
 2,dict,judyhs,119.0,139620,0
-2,dict,qp,128.0,157720,0
+2,dict,qp,126.3,165368,0
 2,dict,art,168.3,221668,0
 2,dict,rax,278.6,211084,0
 2,dict,hot,108.4,123296,0
@@ -139,7 +139,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,paths,judyl,-,0,0
 2,paths,judysl,263.1,126592,0
 2,paths,judyhs,141.9,145928,0
-2,paths,qp,176.5,186176,0
+2,paths,qp,191.5,185800,0
 2,paths,art,217.6,256048,0
 2,paths,rax,325.5,241856,0
 2,paths,hot,74.7,135824,0
@@ -154,7 +154,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,u32d,judyl,11.0,34184,0
 2,u32d,judysl,-,0,0
 2,u32d,judyhs,24.1,37188,0
-2,u32d,qp,12.5,49920,0
+2,u32d,qp,23.7,69080,0
 2,u32d,art,10.7,91240,0
 2,u32d,rax,29.1,90740,0
 2,u32d,hot,19.6,44164,0
@@ -169,7 +169,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,u32s,judyl,37.5,38676,0
 2,u32s,judysl,-,0,0
 2,u32s,judyhs,46.5,40752,0
-2,u32s,qp,12.5,49984,0
+2,u32s,qp,75.5,76800,0
 2,u32s,art,45.7,106968,0
 2,u32s,rax,86.0,125844,0
 2,u32s,hot,49.7,46240,0
@@ -184,7 +184,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,u64d,judyl,11.0,31808,0
 2,u64d,judysl,-,0,0
 2,u64d,judyhs,37.6,42288,0
-2,u64d,qp,13.0,51808,0
+2,u64d,qp,24.7,83472,0
 2,u64d,art,12.4,91120,0
 2,u64d,rax,29.2,90680,0
 2,u64d,hot,19.6,44216,0
@@ -199,7 +199,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 2,u64s,judyl,64.7,45816,0
 2,u64s,judysl,-,0,0
 2,u64s,judyhs,78.4,45984,0
-2,u64s,qp,13.1,49880,0
+2,u64s,qp,81.1,95148,0
 2,u64s,art,49.3,106988,0
 2,u64s,rax,94.2,127600,0
 2,u64s,hot,49.8,46272,0
@@ -214,7 +214,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,dns,judyl,-,0,0
 3,dns,judysl,200.7,130528,0
 3,dns,judyhs,143.2,146596,0
-3,dns,qp,117.2,182708,0
+3,dns,qp,121.2,186308,0
 3,dns,art,183.2,252732,0
 3,dns,rax,297.6,235964,0
 3,dns,hot,97.8,131572,0
@@ -229,7 +229,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,dict,judyl,-,0,0
 3,dict,judysl,244.1,111364,0
 3,dict,judyhs,120.3,139484,0
-3,dict,qp,127.6,157648,0
+3,dict,qp,133.5,167244,0
 3,dict,art,167.5,221696,0
 3,dict,rax,275.7,211084,0
 3,dict,hot,107.2,123388,0
@@ -244,7 +244,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,paths,judyl,-,0,0
 3,paths,judysl,264.9,126620,0
 3,paths,judyhs,146.8,146084,0
-3,paths,qp,172.7,186396,0
+3,paths,qp,181.9,185700,0
 3,paths,art,218.6,256136,0
 3,paths,rax,332.0,241980,0
 3,paths,hot,71.1,135944,0
@@ -259,7 +259,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,u32d,judyl,11.0,34128,0
 3,u32d,judysl,-,0,0
 3,u32d,judyhs,24.1,39216,0
-3,u32d,qp,12.5,49848,0
+3,u32d,qp,24.1,69108,0
 3,u32d,art,10.7,89108,0
 3,u32d,rax,29.2,90744,0
 3,u32d,hot,19.6,42076,0
@@ -274,7 +274,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,u32s,judyl,37.5,40440,0
 3,u32s,judysl,-,0,0
 3,u32s,judyhs,46.3,40676,0
-3,u32s,qp,12.5,51980,0
+3,u32s,qp,76.1,78732,0
 3,u32s,art,45.7,106956,0
 3,u32s,rax,82.5,125880,0
 3,u32s,hot,49.4,44084,0
@@ -289,7 +289,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,u64d,judyl,11.0,31904,0
 3,u64d,judysl,-,0,0
 3,u64d,judyhs,37.5,42380,0
-3,u64d,qp,13.0,51988,0
+3,u64d,qp,24.8,85520,0
 3,u64d,art,12.5,91104,0
 3,u64d,rax,29.0,92776,0
 3,u64d,hot,19.6,44240,0
@@ -304,7 +304,7 @@ rep,dataset,engine,ns_per_op,rss_kB,exit_code
 3,u64s,judyl,55.1,44020,0
 3,u64s,judysl,-,0,0
 3,u64s,judyhs,78.4,46060,0
-3,u64s,qp,13.0,51860,0
+3,u64s,qp,80.6,93220,0
 3,u64s,art,47.3,107084,0
 3,u64s,rax,94.2,127600,0
 3,u64s,hot,49.2,46136,0

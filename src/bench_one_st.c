@@ -903,14 +903,23 @@ static void run_qp(void)
 	 */
 	struct cds_ft_external_arena *leaf_arena = cds_ft_external_arena_create(NULL);
 
+	/*
+	 * qp-trie keeps the key pointer passed to Tsetl, not a copy.  So
+	 * pass the leaf's own copy, not the key_at() pointer.  For an
+	 * integer key, that pointer is ibuf, reused for every key.  For a
+	 * string key, it is the pointer which the lookups pass.  qp's final
+	 * compare would then read the query instead of the leaf's copy.
+	 * qp-trie compares keys with strcmp, so end the copy with a NUL.
+	 */
 	for (unsigned int i = 0; i < n_keys; i++) {
 		size_t kl;
 		const void *kp = key_at(i, ibuf, &kl);
 		entries[i] = cds_ft_external_arena_alloc(leaf_arena,
-			sizeof(struct kv_entry) + kl);
+			sizeof(struct kv_entry) + kl + 1);
 		entries[i]->key_len = kl;
 		memcpy(entries[i]->key, kp, kl);
-		Tbl *new_qp = Tsetl(qp, kp, kl, (void *)entries[i]);
+		entries[i]->key[kl] = '\0';
+		Tbl *new_qp = Tsetl(qp, entries[i]->key, kl, (void *)entries[i]);
 		if (!new_qp) {
 			fprintf(stderr, "Tsetl failed at i=%u\n", i);
 			exit(1);
@@ -940,9 +949,26 @@ static void run_qp(void)
 		double ns = (double)(t1 - t0) / n_keys;
 		if (ns < best) best = ns;
 	}
+
+	/*
+	 * Untimed check: each key must return an entry which holds that
+	 * key.  A dataset may repeat a key, and Tsetl then replaces the
+	 * value, so the entry need not be entries[i].
+	 */
+	unsigned long wrong = 0;
+	for (unsigned int i = 0; i < n_keys; i++) {
+		size_t kl;
+		const void *kp = key_at(i, ibuf, &kl);
+		const struct kv_entry *e = Tgetl(qp, kp, kl);
+
+		wrong += !e || e->key_len != kl || memcmp(e->key, kp, kl);
+	}
 	printf("%.1f %ld\n", best, rss);
+	fprintf(stderr, "QP WRONG: %lu / %u keys\n", wrong, n_keys);
 	cds_ft_external_arena_destroy(leaf_arena);
 	free(entries);
+	if (wrong)
+		exit(1);
 }
 
 static void run_art(void)

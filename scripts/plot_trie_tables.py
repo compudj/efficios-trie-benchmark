@@ -100,7 +100,7 @@ lookup_bar_panels(
     [
         ("hot",        None,          [98, 108, 74]),
         ("wormhole †", None,          [114, 102, 113]),
-        ("qp",         None,          [117, 128, 177]),
+        ("qp",         None,          [122, 132, 182]),
         ("ft_spec",    ENG["ft"][0],  [123, 115, 145]),
         ("judyhs ‡",   None,          [143, 120, 147]),
         ("ft_eager",   ENG["ft2"][0], [166, 169, 210]),
@@ -123,11 +123,11 @@ lookup_bar_panels(
     [
         ("judyl",      None,          [11, 38, 11, 64]),
         ("art",        None,          [11, 46, 12, 48]),
-        ("qp",         None,          [13, 13, 13, 13]),
         ("ft_spec",    ENG["ft"][0],  [16, 35, 17, 35]),
         ("ft_eager",   ENG["ft2"][0], [14, 43, 17, 45]),
         ("hot",        None,          [20, 50, 20, 49]),
         ("artolc",     None,          [22, 97, 23, 99]),
+        ("qp",         None,          [24, 76, 25, 81]),
         ("rax",        None,          [29, 85, 29, 94]),
         ("judyhs ‡",   None,          [24, 47, 38, 78]),
         ("wormhole †", None,          [35, 88, 38, 91]),

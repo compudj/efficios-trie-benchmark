@@ -95,7 +95,7 @@ that support concurrent readers and writers: `ft_spec` / `ft_eager` (RCU),
 `artolc`, `masstree` and `cuckoo` (built `MULTITHREADING`; its API has no
 delete). The rest — `hot` (its single-threaded variant), `wormhole` (through
 its thread-unsafe API), `qp`, `art`, the Judy variants and `rax` — are
-single-threaded structures, there as upper-bound references for what a lookup
+single-threaded structures, there as references for what a lookup
 costs without any concurrency support. The concurrent variants of HOT, ART and
 qp are measured in the multithreaded sections below.
 
@@ -114,7 +114,7 @@ ft_spec beats ft_eager on every dataset](figures/st_lookup_strings.png)
 |------------|------:|-------:|--------:|
 | `hot`      |    98 |    108 |      74 |
 | `wormhole`†|   114 |    102 |     113 |
-| `qp`       |   117 |    128 |     177 |
+| `qp`       |   122 |    132 |     182 |
 | `ft_spec`  |   123 |    115 |     145 |
 | `judyhs`‡  |   143 |    120 |     147 |
 | `ft_eager` |   166 |    169 |     210 |
@@ -128,20 +128,20 @@ ft_spec beats ft_eager on every dataset](figures/st_lookup_strings.png)
 **Integer keys** (`u32/u64` × `d`ense sequential / `s`parse random),
 fastest-first by `u64d`:
 
-![Single-threaded integer-key lookup latency: judyl and art win dense keys
-(11 ns) but degrade 4–6× on sparse; qp is flat at ~13 ns on all four sets;
-ft_spec runs 16–35 ns; rax sits mid-pack; masstree and cuckoo
-trail](figures/st_lookup_ints.png)
+![Single-threaded integer-key lookup latency. judyl and art win dense
+keys (11 ns) but slow down 3.5–6× on sparse keys. ft_spec runs 16–35 ns and
+is fastest on sparse keys. qp runs 24–25 ns dense and 76–81 ns sparse.
+masstree and cuckoo trail.](figures/st_lookup_ints.png)
 
 | Engine     | `u32d` | `u32s` | `u64d` | `u64s` |
 |------------|-------:|-------:|-------:|-------:|
 | `judyl`    |     11 |     38 |     11 |     64 |
 | `art`      |     11 |     46 |     12 |     48 |
-| `qp`       |     13 |     13 |     13 |     13 |
 | `ft_spec`  |     16 |     35 |     17 |     35 |
 | `ft_eager` |     14 |     43 |     17 |     45 |
 | `hot`      |     20 |     50 |     20 |     49 |
 | `artolc`   |     22 |     97 |     23 |     99 |
+| `qp`       |     24 |     76 |     25 |     81 |
 | `rax`      |     29 |     85 |     29 |     94 |
 | `judyhs`‡  |     24 |     47 |     38 |     78 |
 | `wormhole`†|     35 |     88 |     38 |     91 |
@@ -165,9 +165,10 @@ Takeaways:
   dataset** (`ft_spec` on six, `ft_eager` on `u32d`), winning all seven
   against each of `artolc`, `masstree` and `cuckoo`; the next-fastest of those
   is 1.4–2.8× slower (`dns`: `artolc` 212 vs 123; `u64s`: `cuckoo` 98 vs 35).
-  Against the single-threaded upper bound, `ft_spec` is 1.1–1.3× on `dns` /
-  `dict`, 1.9× on `paths`, 1.5× on dense integers and 2.7–2.8× on sparse
-  integers.
+  Against the fastest single-threaded engine, `ft_spec` is 1.1–1.3× on `dns` /
+  `dict`, 2.0× on `paths` and 1.5× on dense integers. On sparse integers
+  `ft_spec` is the fastest engine of all: 35 ns, against 38 (`judyl`) on
+  `u32s` and 48 (`art`) on `u64s`.
 - **FT's two validating modes**: `ft_spec` (speculative — skip-compressed
   encoding, one end-of-walk `memcmp`) is the better default, beating `ft_eager`
   (eager-optimized — per-step exact compares on compressed bytes) on strings
@@ -176,10 +177,10 @@ Takeaways:
   16). Both return validated results — `ft_cand` (the raw,
   *unvalidated* candidate primitive) is excluded from these tables since it skips
   the compare every other engine pays.
-- **`qp` is uniquely distribution-insensitive on integers** — ~12–13 ns on *all
-  four* sets, including the sparse random ones where everything else degrades 2–6×
-  (`judyl` 11→64, `ft` 17→35, `art` 12→48). Its bit-popcount nodes don't care
-  whether keys cluster.
+- **`qp` slows down about 3× on sparse integers** (`u64`: 25 → 81 ns). An
+  earlier version said it was insensitive to the key distribution, at
+  ~13 ns on all four sets. That came from a harness bug: see the
+  correction below.
 - **`judyl` wins dense integers** (11 ns) but collapses on sparse (64); **`judyhs`
   beats `judysl` on strings** (hash suits these distributions better than the
   radix tree), and **`hot` has the fastest string lookups** (74–108 ns).
@@ -211,6 +212,28 @@ Takeaways:
   +1–2% on strings (`dns` 120.5 → 123.2), +4–6% on dense integers (`u32d`
   15.4 → 16.3) and unchanged on sparse integers. Its footprint did grow: RSS
   350 → 404 MB on `dns`, 162 → 206 MB on `u32d`.
+
+> **Correction (2026-12-14): the `qp` rows.** qp-trie stores the key
+> pointer which the caller passes, not a copy of the key. Until this date,
+> `bench_one_st` passed it the pointer which the lookups also use:
+> - Integer keys: a stack buffer which the harness reuses for every key.
+>   So each insert compared its key with itself, and only replaced the
+>   value of the first leaf. The trie held one key, and almost every
+>   lookup returned the wrong entry. The ~13 ns on all four integer sets
+>   was the cost of a lookup in a one-key trie.
+> - String keys: the dataset string. The trie was right. But qp's final
+>   compare read the query string against itself. Every other engine
+>   compares the query with its own copy of the key. This saved qp 4–5 ns.
+>
+> The harness now passes each leaf's own copy, with a NUL after it
+> (qp-trie compares keys with `strcmp`). After the timed runs, it checks
+> that every key returns an entry which holds that key, and fails
+> otherwise. The `qp` rows were measured again on 2026-12-14: median of 3,
+> same pinning. The other rows are from the earlier runs. The `-O3` note
+> above includes `qp`. It was measured with the old harness and not run
+> again. The multi-threaded `bench_scale_qp` inserts stable strings, so its
+> trie is right. But its readers query with the stored pointer too, so its
+> `qp` numbers skip the same compare. It is not changed.
 
 > **Validation fairness.** Every engine stores its own **copy** of each key
 > (FT/qp/ART/Masstree/ART-OLC in a dense `cds_ft_external_arena`; Judy/Cuckoo
