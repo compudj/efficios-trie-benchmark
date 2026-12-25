@@ -964,6 +964,15 @@ _new_ft(enum ft_mode mode) {
 		else if (o && !strcmp(o, "throughput"))
 			cds_ft_group_attr_set_optimize(group_attr, CDS_FT_OPTIMIZE_THROUGHPUT);
 	}
+	/*
+	 * cds_ft_speculative_lookup_key needs the offset of the stored key in
+	 * the group too, also on an eager trie (ft_spec_on_eager_*).  Every
+	 * engine but ft_cand_* stores its keys in a struct ft_arena_slot.
+	 */
+	if (mode != FT_MODE_CAND)
+		cds_ft_group_attr_set_speculative_key_offset(group_attr,
+			offsetof(struct ft_arena_slot, key) -
+				offsetof(struct ft_arena_slot, node));
 	cds_ft_group_create(group_attr, &group);
 	cds_ft_group_attr_destroy(group_attr);
 	cds_ft_create(group, NULL, &ft);

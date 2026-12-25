@@ -439,6 +439,15 @@ static void run_ft(int skip, int candidate, int spec_validated)
 		(skip || spec_validated || candidate)
 			? CDS_FT_LOOKUP_OPTIMIZE_SPECULATIVE
 			: CDS_FT_LOOKUP_OPTIMIZE_EAGER);
+	/*
+	 * cds_ft_speculative_lookup_key needs the offset of the stored key in
+	 * the group too.  Set it for ft_spec only, so that the other modes keep
+	 * the configuration of the published figures.
+	 */
+	if (spec_validated)
+		cds_ft_group_attr_set_speculative_key_offset(attr, key_len_bytes ?
+			offsetof(struct ft_entry_int, key) - offsetof(struct ft_entry_int, ft_node) :
+			offsetof(struct ft_entry, key) - offsetof(struct ft_entry, ft_node));
 	cds_ft_group_create(attr, &group);
 	cds_ft_group_attr_destroy(attr);
 	cds_ft_create(group, NULL, &ft);
