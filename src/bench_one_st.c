@@ -399,6 +399,68 @@ static inline const void *key_at(unsigned int i, uint8_t *intbuf, size_t *klen)
 
 /* ── engines ─────────────────────────────────────────────── */
 
+/*
+ * Untimed: run each query of the FT loops once more and check its result.  Exit
+ * before run_ft() prints a time when a result is wrong: a lookup which the
+ * library refuses is fast, and its time means nothing.
+ *
+ * A query for a key of the dataset must return an entry which holds that key.
+ * A dataset may repeat a key, so the entry need not be entries[i].  A miss query
+ * may find nothing, or a key equal to the query.  A candidate lookup may return
+ * any entry for a miss query.
+ */
+static void ft_check_lookups(struct cds_ft *ft, int candidate, int spec_validated)
+{
+	unsigned int i;
+
+	rcu_read_lock();
+	for (i = 0; i < n_keys; i++) {
+		struct cds_ft_node *found = NULL;
+		enum cds_ft_status s;
+		const uint8_t *q;
+		uint8_t k[8];
+		size_t len, pad, off;
+		int hit, match = 0;
+
+		if (key_len_bytes) {
+			if (key_len_bytes == 4)
+				cds_ft_u32_to_key(ft, (uint32_t)q_int_keys[i], k, CDS_FT_LEN_DEFAULT);
+			else
+				cds_ft_u64_to_key(ft, q_int_keys[i], k, CDS_FT_LEN_DEFAULT);
+			q = k;
+			len = key_len_bytes;
+			pad = CDS_FT_LEN_DEFAULT;
+			off = offsetof(struct ft_entry_int, key);
+			hit = q_int_keys[i] == int_keys[i];
+		} else {
+			q = (const uint8_t *)q_str_keys[i];
+			len = q_str_lens[i];
+			pad = STR_KEYS_READABLE_PAD;
+			off = offsetof(struct ft_entry, key);
+			hit = q_str_keys[i] == str_keys[i];
+		}
+		if (candidate)
+			s = cds_ft_lookup_candidate_key(ft, q, len, pad, &found);
+		else if (spec_validated)
+			s = cds_ft_speculative_lookup_key(ft, q, len, pad, off, &found);
+		else
+			s = cds_ft_eager_lookup_key(ft, q, len, pad, &found);
+		if (s == CDS_FT_STATUS_OK && found)
+			match = (key_len_bytes ||
+				((const struct ft_entry *)found)->key_len == len) &&
+				!memcmp((const char *)found + off, q, len);
+		if (match || (!hit && (s == CDS_FT_STATUS_NOT_FOUND ||
+				(candidate && s == CDS_FT_STATUS_OK))))
+			continue;
+		fprintf(stderr, "FT WRONG: lookup %u (%s query): %s, %s\n", i,
+			hit ? "hit" : "miss", cds_ft_status_to_string(s),
+			found ? "another key" : "no node");
+		exit(1);
+	}
+	rcu_read_unlock();
+	rcu_quiescent_state();
+}
+
 static void run_ft(int skip, int candidate, int spec_validated)
 {
 	struct cds_ft_group_attr *attr;
@@ -581,6 +643,7 @@ static void run_ft(int skip, int candidate, int spec_validated)
 			free(samples);
 		}
 
+		ft_check_lookups(ft, candidate, spec_validated);
 		free(entries);
 	} else {
 		struct ft_entry **entries = calloc(n_keys, sizeof(struct ft_entry *));
@@ -699,6 +762,7 @@ static void run_ft(int skip, int candidate, int spec_validated)
 			free(samples);
 		}
 
+		ft_check_lookups(ft, candidate, spec_validated);
 		cds_ft_external_arena_destroy(ft_entry_arena);
 		free(entries);
 	}
