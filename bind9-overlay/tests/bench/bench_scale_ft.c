@@ -673,6 +673,52 @@ static void ft_cleanup_churn(void)
 		rcu_read_unlock();
 	}
 #endif
+	if (getenv("BENCH_FT_RANK") && getenv("BENCH_FT_RANK_READS")) {
+		/*
+		 * The read cost the run left: time count_keys and lookup_nth
+		 * on the quiescent trie, with its uncounted nodes as they are.
+		 */
+		struct cds_ft_iter *it;
+		struct timespec t0, t1;
+		unsigned long keys = 0, sink = 0;
+		uint64_t seed = 4242;
+		int i, nc = 200, nn = 20000;
+		double cns, nns;
+
+#ifdef BENCH_FT_RANK_DYNAMIC
+		if (getenv("BENCH_FT_RANK_RECOUNT")) {
+			/* Promote every uncounted node the run left. */
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			if (cds_ft_rank_stats_recount(g_ft) != CDS_FT_STATUS_OK)
+				fprintf(stderr, "recount failed\n");
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			rcu_read_lock();
+			fprintf(stderr, "RECOUNT ms=%.1f uncounted=%lu\n",
+				((t1.tv_sec - t0.tv_sec) * 1e9 +
+				 (t1.tv_nsec - t0.tv_nsec)) / 1e6,
+				_cds_ft_debug_rank_uncounted_nodes(g_ft));
+			rcu_read_unlock();
+		}
+#endif
+		cds_ft_iter_create(g_ft, &it);
+		rcu_read_lock();
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (i = 0; i < nc; i++)
+			keys = cds_ft_count_keys(g_ft);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		cns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / nc;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (i = 0; i < nn; i++)
+			sink += cds_ft_lookup_nth(g_ft, it,
+				xorshift64(&seed) % (keys ? keys : 1)) ==
+					CDS_FT_STATUS_OK;
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		nns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / nn;
+		rcu_read_unlock();
+		cds_ft_iter_destroy(it);
+		fprintf(stderr, "RANKREAD keys=%lu count_keys_ns=%.0f lookup_nth_ns=%.0f found=%lu/%d\n",
+			keys, cns, nns, sink, nn);
+	}
 	cds_ft_iter_create(g_ft, &cleanup_iter);
 	pthread_mutex_lock(&g_ft_mutex);
 	for (int i = 0; i < CHURN_KEYS; i++) {
