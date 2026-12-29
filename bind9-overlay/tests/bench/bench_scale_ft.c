@@ -183,11 +183,14 @@ static void ft_build(void)
 	if (getenv("BENCH_FT_RANK")) {
 		if (cds_ft_group_attr_set_rank_stats(attr, true) != CDS_FT_STATUS_OK)
 			abort();
+/* Build with -DBENCH_FT_NO_RANK_DEPTH if the library lacks this call. */
+#ifndef BENCH_FT_NO_RANK_DEPTH
 		if (getenv("BENCH_FT_RANK_DEPTH") &&
 				cds_ft_group_attr_set_rank_uncounted_depth(attr,
 					(unsigned int) atoi(getenv("BENCH_FT_RANK_DEPTH")))
 					!= CDS_FT_STATUS_OK)
 			abort();
+#endif
 #ifdef BENCH_FT_RANK_DYNAMIC
 		if (getenv("BENCH_FT_RANK_DYNAMIC") &&
 				cds_ft_group_attr_set_rank_dynamic(attr, true)
