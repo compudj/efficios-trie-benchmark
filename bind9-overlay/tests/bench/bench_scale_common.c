@@ -574,8 +574,14 @@ static void *mutator_thread(void *arg)
 	return NULL;
 }
 
-/* Per-op throughput in kops/s (insert, replace, remove) into out[3]. */
-static void mutator_run_bench(int nr_readers, double out[3])
+/*
+ * Run one mutator thread with nr_readers readers.  Store the rate of each
+ * mutator operation in out[0..2], in kops/s: insert, replace, remove.  Each is
+ * over the time spent in that operation.  Store the total read rate in out[3],
+ * in Mops/s, over the whole run.  Both are reported because a slower mutator
+ * can be the price of faster readers.
+ */
+static void mutator_run_bench(int nr_readers, double out[4])
 {
 	pthread_t *threads = calloc(nr_readers + 1, sizeof(pthread_t));
 	struct thread_arg *rargs =
@@ -614,6 +620,9 @@ static void mutator_run_bench(int nr_readers, double out[3])
 		out[op] = ma.cnt[op]
 			? (double)ma.cnt[op] / ((double)ma.ns[op] / 1e9) / 1e3
 			: 0.0;
+	out[3] = 0.0;
+	for (int i = 0; i < nr_readers; i++)
+		out[3] += (double)rargs[i].count / DURATION_SEC / 1e6;
 
 	if (g_eng->cleanup_churn)
 		g_eng->cleanup_churn();
@@ -762,15 +771,16 @@ int bench_scale_main(int argc, char **argv, const struct bench_engine *eng)
 	if (getenv("BENCH_MUTATOR") != NULL && eng->writer_op != NULL) {
 		int reader_counts[] = { 0, 1, 2, 4, 8, 16, 32, 64, 96, 128, 191 };
 		size_t nrc = sizeof(reader_counts) / sizeof(reader_counts[0]);
-		printf("# readers insert_kops replace_kops remove_kops\n");
+		printf("# readers insert_kops replace_kops remove_kops read_mops\n");
 		fflush(stdout);
 		for (size_t i = 0; i < nrc; i++) {
 			int nr = reader_counts[i];
 			if (nr + 1 > max_threads)	/* +1 for the mutator */
 				break;
-			double out[3];
+			double out[4];
 			mutator_run_bench(nr, out);
-			printf("%d %.1f %.1f %.1f\n", nr, out[0], out[1], out[2]);
+			printf("%d %.1f %.1f %.1f %.1f\n", nr, out[0], out[1], out[2],
+				out[3]);
 			fflush(stdout);
 		}
 		return 0;
