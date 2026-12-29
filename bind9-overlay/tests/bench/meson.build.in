@@ -98,7 +98,11 @@ urcu_ft_qsbr_dep = declare_dependency(
 bench_threads_dep = dependency('threads')
 # bench_scale_common.c can interleave allocations across NUMA nodes
 # (BENCH_NUMA_INTERLEAVE); every bench_scale_* engine links it, so all need libnuma.
-bench_numa_dep = meson.get_compiler('c').find_library('numa')
+# It also calls pow() (the Zipf key pick, BENCH_ZIPF), hence libm.
+bench_numa_dep = [
+    meson.get_compiler('c').find_library('numa'),
+    meson.get_compiler('c').find_library('m'),
+]
 # bench_topology.c pins one worker per physical core (no SMT siblings) via hwloc,
 # regardless of host topology; load-names and every bench_scale_* engine link it.
 bench_hwloc_dep = dependency('hwloc')
