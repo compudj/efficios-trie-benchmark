@@ -140,8 +140,8 @@ lookup_bar_panels(
 # ══ 3. load-names — FT vs BIND9 QP-trie @ 192 cores (median of 5, min–max) ════
 fig, ax = plt.subplots(figsize=(8.0, 2.6), dpi=150)
 data = [  # (label, median, lo, hi, color)
-    ("ft_spec_il", 1241, 1212, 1264, ENG["ft"][0]),
-    ("qp_il",       902,  842, 1084, ENG["b9qp"][0]),
+    ("ft_spec_il", 1388, 1375, 1395, ENG["ft"][0]),
+    ("qp_il",      1166, 1164, 1170, ENG["b9qp"][0]),
 ]
 ypos = [1, 0]
 for (label, med, lo, hi, color), y in zip(data, ypos):
@@ -152,25 +152,26 @@ for (label, med, lo, hi, color), y in zip(data, ypos):
             fontsize=10, color="#333333")
 ax.set_yticks(ypos, [d[0] for d in data], fontsize=11)
 ax.tick_params(axis="y", length=0)
-ax.set_xlim(0, 1600)
+ax.set_xlim(0, 1800)
 ax.set_xlabel("query throughput @ 192 cores (Mops/s, higher is better)", fontsize=10)
-ax.text(1241 / 2, 1, "≈ 1.4× BIND9-QP", va="center", ha="center",
+ax.text(1388 / 2, 1, "1.2× BIND9-QP", va="center", ha="center",
         fontsize=10.5, color="white", fontweight="bold", zorder=6)
 style_ax(ax, ygrid=False, xgrid=True)
 ax.set_title("load-names @ 192 cores — Fractal Trie vs BIND9 dns_qpmulti",
              fontsize=12.5, fontweight="bold", pad=24)
 ax.text(0.0, 1.12, "1M DNS names, both NUMA-interleaved + cache-primed · "
-        "median of 5 (whisker = min–max) · 2× EPYC 9654",
+        "median of 3 (whisker = min–max) · 2× EPYC 9654",
         transform=ax.transAxes, fontsize=9, color="#666666")
 save(fig, "loadnames_ft_vs_qp.png")
 
-# ══ 4. load-names — thread sweep, 5 concurrent engines (median of 5) ══════════
+# ══ 4. load-names — thread sweep, 6 concurrent engines (median of 5) ══════════
 LOADNAMES = [  # (engine key, label, [64, 128, 192])
-    ("ft",       "ft_spec_il", [289, 710, 1241]),
-    ("hotrowex", "hotrowex",   [258, 501, 760]),
-    ("artolc",   "artolc",     [165, 309, 457]),
-    ("artrowex", "artrowex",   [164, 307, 453]),
-    ("masstree", "masstree",   [156, 251, 178]),
+    ("ft",       "ft_spec_il",             [392, 886, 1388]),
+    ("hotrowex", "hotrowex (no removal)",  [382, 844, 1395]),
+    ("b9qp",     "qp_il",                  [314, 745, 1166]),
+    ("artolc",   "artolc",                 [249, 642, 1072]),
+    ("artrowex", "artrowex",               [247, 602, 959]),
+    ("masstree", "masstree",               [167, 270, 365]),
 ]
 fig, ax = plt.subplots(figsize=(8.6, 5.2), dpi=150)
 xs = [64, 128, 192]
@@ -178,34 +179,31 @@ for key, label, ys in LOADNAMES:
     color, marker = ENG[key]
     ax.plot(xs, ys, color=color, lw=2.0, marker=marker, ms=7,
             markeredgecolor="white", markeredgewidth=1.1, zorder=4, label=label)
-ax.annotate("FT 1.6× HOTRowex at 192", xy=(192, 1241), xytext=(118, 1120),
-            fontsize=9.5, color="#333333",
-            arrowprops=dict(arrowstyle="-|>", color="#555555", lw=1.1,
-                            connectionstyle="arc3,rad=-0.2"))
 ax.set_xlim(52, 204)
 ax.xaxis.set_major_locator(FixedLocator(xs))
-ax.set_ylim(0, 1350)
+ax.set_ylim(0, 1500)
 ax.set_xlabel("threads (one per physical core)", fontsize=10.5)
 ax.set_ylabel("query throughput (Mops/s, higher is better)", fontsize=10.5)
 style_ax(ax)
 leg = ax.legend(loc="upper left", frameon=True, fontsize=10)
 leg.get_frame().set_edgecolor("#dddddd")
-ax.set_title("load-names lookup scaling — FT vs HOTRowex vs ART-OLC/ROWEX vs Masstree",
+ax.set_title("load-names lookups — FT vs five concurrent tries",
              fontsize=12.5, fontweight="bold", pad=26)
-ax.text(0.0, 1.03, "1M DNS names, sequential lookups, all engines validating · "
-        "median of 5 · Masstree falls back past 128", transform=ax.transAxes,
+ax.text(0.0, 1.03, "each thread looks up its own 1M/(n+1) names · 32 jemalloc arenas · "
+        "median of 3", transform=ax.transAxes,
         fontsize=9.5, color="#666666")
 save(fig, "loadnames_scaling.png")
 
 # ══ 5. bench_scale — read throughput vs readers (+RSS), 6 engines ═════════════
 #      two tables → two line panels (1 writer + N readers / readers only) + RSS
 SCALE_RW = [  # (key, label, w=[64,96,128,191], ro=[64,96,128,192], rss MB)
-    ("ft",       "ft",       [188, 280, 364, 529], [193, 289, 382, 560], 434),
-    ("ft2",      "ft_qsbr",  [179, 268, 359, 532], [194, 291, 383, 561], 419),
-    ("hotrowex", "hotrowex", [202, 309, 410, 598], [202, 302, 402, 610], 113),
-    ("artolc",   "artolc",   [128, 191, 256, 377], [138, 209, 276, 409], 144),
-    ("artrowex", "artrowex", [129, 192, 255, 373], [134, 199, 266, 402], 144),
-    ("masstree", "masstree", [127, 187, 249, 363], [136, 202, 261, 373], 186),
+    ("ft",       "ft",       [177, 264, 349, 511], [183, 273, 365, 545], 353),
+    ("ft2",      "ft_qsbr",  [180, 270, 356, 526], [187, 278, 366, 533], 353),
+    ("hotrowex", "hotrowex (no removal)", [196, 292, 388, 574], [199, 297, 392, 595], 113),
+    ("b9qp",     "b9qp",     [135, 198, 268, 400], [140, 212, 281, 417], 715),
+    ("artolc",   "artolc",   [128, 189, 256, 380], [131, 195, 263, 393], 144),
+    ("artrowex", "artrowex", [124, 185, 249, 372], [134, 199, 261, 385], 144),
+    ("masstree", "masstree", [133, 196, 254, 363], [123, 183, 250, 367], 186),
 ]
 fig, axes = plt.subplots(1, 3, figsize=(12.5, 4.8), dpi=150,
                          gridspec_kw={"width_ratios": [1, 1, 0.62]})
@@ -231,12 +229,12 @@ for y, r in zip(ypos, SCALE_RW):
     axes[2].text(r[4] + 8, y, f"{r[4]} MB", va="center", fontsize=8.5, color="#333333")
 axes[2].set_yticks(ypos, [r[1] for r in SCALE_RW], fontsize=9)
 axes[2].tick_params(axis="y", length=0)
-axes[2].set_xlim(0, 540)
+axes[2].set_xlim(0, 900)
 axes[2].set_xlabel("RSS after build (MB)", fontsize=10)
 axes[2].set_title("footprint", fontsize=11, fontweight="bold")
 style_ax(axes[2], ygrid=False, xgrid=True)
 handles, labels = axes[0].get_legend_handles_labels()
-fig.legend(handles, labels, loc="upper center", ncol=6, fontsize=10,
+fig.legend(handles, labels, loc="upper center", ncol=7, fontsize=10,
            frameon=False, bbox_to_anchor=(0.5, 1.02))
 fig.suptitle("bench_scale read scaling — 1M DNS keys, validated lookups, "
              "one thread per physical core (medians)",
@@ -245,16 +243,16 @@ save(fig, "scale_rw_reads.png")
 
 # ══ 6. mutator insert throughput vs reader count (the rwlock cliff) ═══════════
 INSERT = [  # (key, label, [0, 1, 16, 64, 191] readers, kops/s)
-    ("masstree", "masstree (optimistic)", [11246, 11191, 10787, 10346, 9133]),
-    ("hotrowex", "hotrowex (ROWEX)",      [5700, 5712, 5543, 5395, 5142]),
-    ("artolc",   "artolc (OLC)",          [3872, 3544, 2398, 1915, 1444]),
-    ("artrowex", "artrowex (ROWEX)",      [3263, 3007, 2183, 1830, 1395]),
-    ("ft2",      "ft, list off (RCU)",    [749, 711, 624, 525, 313]),
-    ("ft",       "ft (RCU)",              [493, 474, 427, 366, 239]),
-    ("b9qp",     "b9qp (RCU)",            [446, 438, 346, 290, 210]),
-    ("judy",     "judy (rwlock)",         [10728, 2, 14, 130, 492]),
-    ("qp",       "qp (rwlock)",           [9165, 2, 11, 87, 466]),
-    ("art",      "art (rwlock)",          [10250, 2, 11, 120, 470]),
+    ("masstree", "masstree (optimistic)", [11231, 11149, 10815, 10309, 8687]),
+    ("hotrowex", "hotrowex upsert (ROWEX)", [5691, 5666, 5424, 5260, 5109]),
+    ("artolc",   "artolc (OLC)",          [3837, 3610, 2317, 1889, 1411]),
+    ("artrowex", "artrowex (ROWEX)",      [3230, 3024, 2081, 1753, 1361]),
+    ("ft2",      "ft, list off (RCU)",    [633, 607, 571, 515, 341]),
+    ("ft",       "ft (RCU)",              [442, 432, 409, 369, 261]),
+    ("b9qp",     "b9qp (RCU)",            [475, 469, 378, 320, 235]),
+    ("judy",     "judy (rwlock)",         [10754, 2, 14, 101, 450]),
+    ("qp",       "qp (rwlock)",           [9095, 2, 14, 95, 473]),
+    ("art",      "art (rwlock)",          [10249, 2, 11, 108, 484]),
 ]
 READERS = ["0", "1", "16", "64", "191"]
 fig, ax = plt.subplots(figsize=(9.6, 5.8), dpi=150)
@@ -280,7 +278,7 @@ for s in ("top", "right"):
     ax.spines[s].set_visible(False)
 fig.legend(*ax.get_legend_handles_labels(), loc="upper center", ncol=5,
            fontsize=9, frameon=False, bbox_to_anchor=(0.5, 0.995))
-fig.text(0.5, 1.008, "BENCH_MUTATOR=1, median of 3 · rwlock engines dashed · log y",
+fig.text(0.5, 1.008, "BENCH_MUTATOR=1, median of 3 (5 for FT) · rwlock engines dashed · log y",
          ha="center", fontsize=9.5, color="#666666")
 fig.suptitle("Single-mutator insert throughput vs reader concurrency — "
              "RCU and the concurrent tries never collapse",
@@ -289,16 +287,16 @@ save(fig, "mutator_insert.png", rect=(0, 0, 1, 0.89))
 
 # ══ 7. replace / remove at the endpoints (0 vs 191 readers) — dumbbells ═══════
 REPL = [  # (label, replace0, replace191, remove0, remove191)  None = n/a
-    ("masstree", 13071, 11799, 12239, 8530),
-    ("hotrowex", 6258, 5570, None, None),
-    ("ft, list off", 2346, 1202, 921, 497),
-    ("ft",       1410, 720, 711, 364),
-    ("artolc",   1221, 1097, 1191, 1002),
-    ("artrowex", 781, 756, 1142, 982),
-    ("b9qp",     464, 210, 484, 221),
-    ("judy",     15385, 769, 9086, 404),
-    ("qp",       17333, 1190, 15927, 936),
-    ("art",      15342, 851, 12399, 520),
+    ("masstree", 13051, 11425, 12209, 8347),
+    ("hotrowex", 6206, 5471, None, None),
+    ("ft",       1684, 1224, 700, 482),
+    ("ft, list off", 1676, 1160, 779, 516),
+    ("artolc",   1214, 1072, 1192, 983),
+    ("artrowex", 779, 695, 1143, 901),
+    ("b9qp",     436, 221, 483, 238),
+    ("judy",     15357, 742, 9069, 380),
+    ("qp",       17268, 1155, 14715, 868),
+    ("art",      15319, 854, 12185, 515),
 ]
 C0, C191 = "#b3b3b3", "#0072B2"
 fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=150, sharey=True)
@@ -308,7 +306,7 @@ for ax, (i0, i1), ptitle in [(axes[0], (1, 2), "replace"), (axes[1], (3, 4), "re
     for y, row in zip(ypos, REPL):
         v0, v1 = row[i0], row[i1]
         if v0 is None:
-            ax.text(80, y, "n/a — ROWEX has no delete", va="center",
+            ax.text(80, y, "n/a — HOTRowex does not support removal", va="center",
                     fontsize=8.5, color="#888888", style="italic")
             continue
         ax.plot([v0, v1], [y, y], color="#cccccc", lw=2.2, zorder=2)
@@ -335,21 +333,21 @@ legend_items = [
 fig.legend(handles=legend_items, loc="upper center", ncol=2, fontsize=10.5,
            frameon=False, bbox_to_anchor=(0.5, 1.02))
 fig.suptitle("Replace & remove throughput, 0 → 191 concurrent readers — "
-             "the rwlock engines lose 13–23×, RCU/optimistic engines degrade gently",
+             "the rwlock engines lose 15–24×, RCU/optimistic engines degrade gently",
              fontsize=12, fontweight="bold", y=1.1)
 save(fig, "mutator_replace_remove.png")
 
 # ══ 8. ordered iteration throughput vs reader threads ═════════════════════════
 ITER = [  # (key, label, [1, 16, 64, 192] next-Mops/s)
-    ("ft",       "ft (batched cell gather)", [500, 7979, 32081, 89855]),
-    ("hotrowex", "hotrowex",                 [176, 2846, 10977, 29007]),
-    ("b9qp",     "b9qp",                     [92, 1468, 5609, 14963]),
-    ("art",      "art",                      [22, 322, 1272, 3772]),
-    ("masstree", "masstree",                 [17, 270, 1078, 3041]),
-    ("artolc",   "artolc",                   [14, 226, 889, 2583]),
-    ("artrowex", "artrowex",                 [12, 198, 787, 2258]),
-    ("judy",     "judy",                     [5.3, 88, 355, 981]),
-    ("qp",       "qp",                       [4.9, 77, 306, 931]),
+    ("ft",       "ft (batched cell gather)", [501, 7995, 32118, 90147]),
+    ("hotrowex", "hotrowex",                 [176, 2859, 11005, 28997]),
+    ("b9qp",     "b9qp",                     [90, 1441, 5524, 14744]),
+    ("art",      "art",                      [22, 321, 1269, 3765]),
+    ("masstree", "masstree",                 [17, 273, 1092, 3033]),
+    ("artolc",   "artolc",                   [14, 225, 884, 2553]),
+    ("artrowex", "artrowex",                 [12, 196, 763, 2142]),
+    ("judy",     "judy",                     [5.3, 88, 352, 979]),
+    ("qp",       "qp",                       [4.8, 77, 305, 935]),
 ]
 XT = ["1", "16", "64", "192"]
 fig, ax = plt.subplots(figsize=(9.6, 5.8), dpi=150)
@@ -373,7 +371,7 @@ for s in ("top", "right"):
     ax.spines[s].set_visible(False)
 fig.legend(*ax.get_legend_handles_labels(), loc="upper center", ncol=5,
            fontsize=9, frameon=False, bbox_to_anchor=(0.5, 0.995))
-fig.text(0.5, 1.008, "BENCH_ITERATE=1, median of 3 · 1M keys · log y · "
+fig.text(0.5, 1.008, "BENCH_ITERATE=1, median of 3 (5 for FT) · 1M keys · log y · "
          "ST engines (judy/qp/art) dashed gray",
          ha="center", fontsize=9.5, color="#666666")
 fig.suptitle("Ordered iteration scaling — every engine near-linear; "
@@ -384,9 +382,9 @@ save(fig, "ordered_iteration.png", rect=(0, 0, 1, 0.89))
 # ══ 9. FT ordered-scan configuration steps @ 192T ═════════════════════════════
 STEPS = [  # (label, Mops/s) — sequential blues: one hue, light→dark (magnitude)
     ("cds_ft_next descent (pre-cell, June)", 350, "#b8d4ea"),
-    ("+ ordered cell list (FT_ORD)", 7260, "#7fb2d9"),
-    ("+ compaction (FT_BENCH_COMPACT)", 18351, "#3d8bc4"),
-    ("+ batched gather (FT_BATCH=64)", 89855, "#0072B2"),
+    ("+ ordered cell list (FT_ORD)", 7067, "#7fb2d9"),
+    ("+ compaction (FT_BENCH_COMPACT)", 16699, "#3d8bc4"),
+    ("+ batched gather (FT_BATCH=64)", 90147, "#0072B2"),
 ]
 fig, ax = plt.subplots(figsize=(9.0, 3.0), dpi=150)
 ypos = [3, 2, 1, 0]
@@ -406,7 +404,7 @@ ax.grid(axis="x", which="major", color="#ececec", lw=0.7, zorder=0)
 ax.set_axisbelow(True)
 for s in ("top", "right"):
     ax.spines[s].set_visible(False)
-ax.set_title("How FT ordered iteration got 257× faster — each step, same 1M-key set",
+ax.set_title("How FT ordered iteration got 258× faster — each step, same 1M-key set",
              fontsize=12, fontweight="bold", pad=10)
 save(fig, "ft_iter_steps.png")
 
@@ -415,20 +413,20 @@ QPM = {
     "Read-only": {
         "xticks": ["1", "16", "64", "192"],
         "series": [  # (key, label, values Mops/s)
-            ("b9qp", "qp (dns_qpmulti)", [2.6, 45.0, 180, 534]),
-            ("ft",   "FT speculative",   [2.4, 44.0, 175, 515]),
-            ("ft2",  "FT eager",         [2.4, 43.2, 172, 498]),
+            ("b9qp", "qp (dns_qpmulti)", [2.6, 46.1, 183, 542]),
+            ("ft",   "FT speculative",   [2.5, 44.2, 176, 511]),
+            ("ft2",  "FT eager",         [2.4, 43.1, 172, 495]),
         ],
-        "note": "miss-heavy (~50%): qp exits early on a miss — FT trails ~4%",
+        "note": "~50% of lookups miss: FT speculative trails qp by ~6%",
     },
     "Mutate + read": {
         "xticks": ["1", "16", "64", "191"],
         "series": [
-            ("b9qp", "qp (dns_qpmulti)", [1.4, 36.1, 149, 455]),
-            ("ft",   "FT speculative",   [2.0, 38.2, 152, 466]),
-            ("ft2",  "FT eager",         [1.8, 37.3, 149, 452]),
+            ("b9qp", "qp (dns_qpmulti)", [1.5, 36.9, 150, 467]),
+            ("ft",   "FT speculative",   [2.0, 37.4, 152, 450]),
+            ("ft2",  "FT eager",         [1.8, 36.6, 149, 439]),
         ],
-        "note": "under write contention FT pulls level/ahead (1.0–1.4×)",
+        "note": "FT spec: 1.3× at 1 reader (with a third of qp's updates),\n0.96× at 191 readers (with 1.7× qp's updates)",
     },
 }
 fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.8), dpi=150, sharey=True)

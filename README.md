@@ -12,6 +12,7 @@ implementations:
 | `qp`       | qp-trie (quadbit popcount), Tony Finch          | `third_party/qp-trie` (vendored)|
 | `art`      | Adaptive Radix Tree (libart), Armon Dadgar      | `third_party/libart` (vendored) |
 | `hot`      | Height Optimized Trie (Binna et al., SIGMOD'18) | `third_party/hot` (ISC, vendored) |
+| `hotrowex` | HOT's concurrent ROWEX variant: lookup, scan, insert and `upsert`, **no removal** | `third_party/hot` (ISC, vendored); MT |
 | `cuckoo`   | Cuckoo Trie (Zeitak & Morrison, SOSP'21)        | `third_party/cuckoo-trie` (Unlicense) |
 | `judy` / `judyl` / `judysl` / `judyhs` | Judy — combined, JudyL (int), JudySL (string radix), JudyHS (hash) | system `libJudy` |
 | `masstree` | Masstree, B+tree-of-tries (Mao/Kohler/Morris)   | `third_party/masstree` (MIT); ST + MT |
@@ -290,19 +291,25 @@ make urcu      # if not already built
 make bind9     # clone bind9 @ pinned commit, apply overlay, build the benches
 ```
 
-The multithreaded figures in this README were measured against the
-transaction-engine FT (`ft-txn-integ` @ 9484d87e), not `config.mk`'s default
-branch. To reproduce them, build that branch into its own tree and point both
-the build and the run at it:
+The multithreaded trie figures in this README (`load-names`, `bench_scale`,
+`qpmulti_ft`) were measured on 2026-12-28 and 29 with FT at commit edb71fc6 of
+`fractal-trie-dev`. The single-thread tables above are older: they use 9484d87e.
+`make urcu` builds the tip of the branch. To reproduce the multithreaded
+figures, check that commit out in a tree of its own, and point both the build
+and the run at it:
 
 ```sh
-U=$PWD/urcu-txn-build-ft-9484d87e
-make urcu  URCU_BRANCH=ft-txn-integ URCU_BUILD=$U
+U=$PWD/urcu-build-ft-edb71fc6
+make urcu  URCU_BUILD=$U
+git -C $U checkout edb71fc6 && make -C $U/src
 make bind9 URCU_BUILD=$U
 LD_LIBRARY_PATH=$U/src/.libs bind9-src/build/tests/bench/bench_scale_ft 192
 ```
 
-Raw per-run data for every multithreaded table: `scripts/mt_scale.csv`.
+Raw per-run data for these tables: `scripts/mt_scale.csv`. Its `ft*@9484d87e`
+rows are the previous FT version, run in the same session with the two versions
+alternating. The CPU frequency governor was `schedutil`. A few figures appear
+only in the text, and are not in this file.
 
 Run it (note the `LD_LIBRARY_PATH` — see below):
 
@@ -329,30 +336,50 @@ newest FT symbols are missing. `make bind9` prints the exact command to use.
 
 ### Result — FT vs BIND9 QP-trie at 192 cores
 
-Lookup throughput on 1M DNS names (`datasets/names-1M-shuf.csv`), comparing the
-Fractal Trie reference engine `ft_spec_il` (speculative descent + library-side
-memcmp validation) against BIND9's `dns_qpmulti` (`qp_il`), apples-to-apples:
-both use the same NUMA-interleaved (`il`) leaf/payload placement, and **both are
-cache-primed** (priming is on by default for every engine — see above).
+Lookup throughput in a trie of about 1M DNS names
+(`datasets/names-1M-shuf.csv`), comparing the Fractal Trie reference engine
+`ft_spec_il` (speculative descent + library-side memcmp validation) against
+BIND9's `dns_qpmulti` (`qp_il`). Both use the same NUMA-interleaved (`il`)
+leaf/payload placement, and **both are cache-primed** (priming is on by default
+for every engine — see above). One difference remains, and it favours FT. After
+each lookup, the test reads the user data of the name. For FT, it is in the
+memory which the key compare has just read. For qp, it is a separate 64-byte
+line. The cost of this extra read was not measured.
 
-![FT vs BIND9 QP at 192 cores: ft_spec_il ≈1241 Mops/s vs qp_il ≈902 — about
-1.4×, whiskers spanning the min–max of 5 runs](figures/loadnames_ft_vs_qp.png)
+**What this test measures.** Each thread looks up only the names it inserted, in
+the order it inserted them. With `n` threads a thread has `1M / (n + 1)` names:
+16,131 at 64 threads and 5,433 at 192. So the working set of a thread shrinks
+as threads are added, and the total rate can grow faster than the thread count.
+Compare the engines with each other at one thread count. Do not read a scaling
+factor from one thread count to the next. For random lookups over all the keys,
+see the `bench_scale` section below.
+
+![FT vs BIND9 QP at 192 cores: ft_spec_il 1388 Mops/s vs qp_il 1166 — about
+1.2×, whiskers spanning the min–max of 3 runs](figures/loadnames_ft_vs_qp.png)
 
 | Engine        | Query throughput @ 192 cores | vs BIND9-QP |
 |---------------|------------------------------|-------------|
-| `ft_spec_il`  | **≈ 1241 Mops/s** (1212–1264) | **≈ 1.4×** |
-| `qp_il`       | ≈ 902 Mops/s (842–1084)       | 1×          |
+| `ft_spec_il`  | **1388 Mops/s** (1375–1395)  | **1.2×**    |
+| `qp_il`       | 1166 Mops/s (1164–1170)      | 1×          |
 
-Median of 5 runs (min–max in parentheses), `QUERY_LOOPS=1`, priming on, FT at
-`ft-txn-integ` @ 9484d87e. Across the thread sweep the FT lead **grows from
-≈ 1.1× at 1 thread to ≈ 1.4× at 192** (1.16× at 64, 1.32× at 128) — FT scales
-better at the top because its RCU read path dirties no shared memory while
-BIND9-QP's read path write-shares. `qp_il` has the higher run-to-run variance
-of the two. (`qp_local` was not re-measured.)
+Median of 3 runs (min–max in parentheses), priming on, 32 jemalloc arenas (see
+the next section), FT at edb71fc6. `QUERY_LOOPS` repeats the pass so that each
+thread is timed for at least 0.3 s: 500 at 192 threads, 300 at 128 and 120 at 64.
+The FT lead is 1.2× at all three. (`qp_local` was not re-measured.) To run one
+point, with `$U` as above:
+
+```sh
+MALLOC_CONF=narenas:32 QUERY_LOOPS=500 BENCH_THREADS=192 BENCH_ENGINE=ft_spec_il \
+  LD_LIBRARY_PATH=$U/src/.libs \
+  bind9-src/build/tests/bench/load-names datasets/names-1M-shuf.csv
+```
+
+In `scripts/mt_scale.csv`, these runs are named `long,narenas=32`. Runs with one
+pass (`QUERY_LOOPS=1`) are named `1pass`.
 
 > Note: cache priming must be applied to *all* engines or the comparison is
 > badly skewed — with priming on FT only (the old `FT_PRIME` default), `qp_il`
-> measured ~405 Mops/s cold vs ~938 warm, inflating the FT lead to a spurious
+> measured ~405 Mops/s cold vs ~938 warm in June, inflating the FT lead to a spurious
 > ~3.1×. Always compare warm-vs-warm (or cold-vs-cold).
 
 **Hardware:** 2× AMD EPYC 9654 (Zen 4 "Genoa"), 96 cores/socket = **192
@@ -365,57 +392,91 @@ L1/L2/FPU, no SMT-sibling contention).
 
 HOT's concurrent ROWEX trie (`hotrowex`), Masstree (`masstree`), ART-OLC
 (`artolc`), and ART-ROWEX (`artrowex`) are all wired into load-names, so the same
-read-only, sequential-access, real-names sweep compares them against `ft_spec_il`
-on equal footing — all validate every lookup and store key copies in a
-NUMA-interleaved arena (HOT keys on a NUL-terminated qpkey copy; Masstree on the
-binary qpkey bytes; both ARTs on a `\0`-terminated qpkey, since ART needs
-byte-prefix-free keys). Median of 5 runs, query Mops/s (fresh process per thread
-count):
+read-only, real-names test compares them against `ft_spec_il`. All validate
+every lookup, and store key copies in NUMA-interleaved memory (HOT keys on a
+NUL-terminated qpkey copy; Masstree on the binary qpkey bytes; both ARTs on a
+`\0`-terminated qpkey, since ART needs byte-prefix-free keys). The key copies of
+HOTRowex, Masstree and the ARTs are packed in insertion order, which is also the
+lookup order here. FT and qp use one 576-byte slot per key.
 
-![load-names thread sweep: FT-spec leads at 64, 128 and 192 threads, 1.6×
-HOTRowex at 192; both ARTs trail at about a third of FT; Masstree falls back
-past 128](figures/loadnames_scaling.png)
+Query Mops/s, one process per thread count, 32 jemalloc arenas for every engine.
+The rows at 64 threads and above are medians of 3 runs of at least 0.3 s. The
+1-thread row is a median of 5 runs of about 0.1 s, on half the names:
 
-| Threads | `ft_spec_il` | `hotrowex` | `artolc` | `artrowex` | `masstree` |
-|--------:|-------------:|-----------:|---------:|-----------:|-----------:|
-| 1       | 4.9          | **6.5**    | 4.3      | 4.2        | 4.2        |
-| 64      | **289**      | 258        | 165      | 164        | 156        |
-| 128     | **710**      | 501        | 309      | 307        | 251        |
-| 192     | **1241**     | 760        | 457      | 453        | 178        |
+![load-names at 64, 128 and 192 threads: FT-spec and HOTRowex are within 5% of
+each other and level at 192; qp, ART-OLC, ART-ROWEX and Masstree
+follow](figures/loadnames_scaling.png)
 
-**FT-spec leads from 128 threads up; at 64 it depends on placement.** HOTRowex
-is ahead single-threaded (6.5 vs 4.9 Mops/s), FT-spec is 1.4× ahead at 128 and
-1.6× at 192. This is the **inverse** of the random-access read/write
-`bench_scale` result (where HOTRowex leads at 192) — load-names does
-*sequential* lookups (prefetch-friendly) on real qpkeys with FT's leaf slots
-round-robin **interleaved** across NUMA nodes. The 64-thread row is the one to
-read with care: see the caveat below.
+| Threads | `ft_spec_il` | `hotrowex` † | `qp_il` | `artolc` | `artrowex` | `masstree` |
+|--------:|-------------:|-------------:|--------:|---------:|-----------:|-----------:|
+| 1       | 4.9          | **6.5**      | 4.5     | 4.3      | 4.2        | 4.3        |
+| 64      | 392          | 382          | 314     | 249      | 247        | 167        |
+| 128     | **886**      | 844          | 745     | 642      | 602        | 270        |
+| 192     | 1388         | **1395**     | 1166    | 1072     | 959        | 365        |
 
-**The two ARTs are level** (457 vs 453 at 192) and trail both radix tries. Their
-gap to `ft_spec_il` is not a constant factor here: 1.1× behind at 1 thread, 1.8×
-at 64, 2.7× at 192. ART-OLC goes 4.3 → 165 → 309 → 457, about 106× from 1 to 192
-threads.
+**† HOTRowex does not support removal.** This test only looks keys up, so the
+read figures are comparable, but HOTRowex cannot serve a workload which deletes
+keys.
 
-**Masstree does not scale here** — it peaks at 128 (251) and falls back at 192
-(178 median, with two of five runs at ~335). On the random-access `bench_scale`
-sweep it does scale (373 @ 192), so the stall is specific to this workload.
+**FT-spec and HOTRowex are level at 192 threads.** Their runs overlap there.
+HOTRowex is 1.3× faster on one thread. FT-spec is 1.05× faster at 128. At 64 it
+is 1.03× faster, which is less than the effect of node placement (see the caveat
+below), so read that row as level. **Among the engines which support removal, FT-spec is the fastest in
+every row.** At 192 it leads BIND9-QP by 1.2×, ART-OLC by 1.3×, ART-ROWEX by
+1.4× and Masstree by 3.8×.
+
+**The number of jemalloc arenas matters.** An arena here is one of the heaps of
+the allocator, not the key arena of the benchmark. `load-names` links jemalloc,
+which by default creates four arenas per CPU: 1536 on this machine.
+`MALLOC_CONF=narenas:32` limits it to 32. At 192 threads, query Mops/s, median
+(min–max) of 3 runs:
+
+| Engine | default (1536 arenas) | 32 arenas |
+|--------------|-----------------:|-----------------:|
+| `ft_spec_il` | 1386 (1380–1391) | 1388 (1375–1395) |
+| `hotrowex`   | 845 (821–850)    | 1395 (1380–1396) |
+| `qp_il`      | 1162 (1161–1163) | 1166 (1164–1170) |
+| `artolc`     | 555 (550–561)    | 1072 (1053–1078) |
+| `artrowex`   | 534 (521–543)    | 959 (957–961) |
+| `masstree`   | 343 (342–344)    | 365 (360–366) |
+
+HOTRowex and both ARTs allocate each trie node with the general allocator, and
+they are the engines which gain (1.7× to 1.9×). FT and qp do not depend on the
+setting, so limiting the arenas is fair to all. We also tried 1 to 192 arenas on
+HOTRowex and ART-OLC, with one pass. From 1 to 32 arenas, ART-OLC stays within
+3%, and HOTRowex varies more, without a clear trend. Both are slower from 64
+arenas up. Why fewer arenas make these lookups faster is not known.
+
+`bench_scale` does not show the effect. Most of its engines use the glibc
+allocator. Limiting glibc to 32 arenas did not change the read rates. That is
+expected: one thread builds the trie, so its nodes come from one arena at any
+setting.
+
+> **Correction (2026-12-29).** Until this date, this section gave FT-spec a lead
+> of 1.6× over HOTRowex at 192 threads and 1.4× at 128, and put both ARTs at
+> about a third of FT. Two things were wrong:
+> - Every engine ran with jemalloc's default arena count, which holds HOTRowex
+>   and the ARTs back.
+> - `QUERY_LOOPS` was 1, so at 192 threads each thread was timed for about 1 ms.
+>   Such runs scatter: with this FT version, two sets of 5 runs gave medians of
+>   1162 and 1260 Mops/s. Masstree fell to about 180 in half of the runs. With
+>   windows of at least 0.3 s its runs agree within 2%.
+>
+> The arena count alone explains the false lead: with the default count, longer
+> windows still give 1.6×. The short windows only added noise.
+>
+> The arena count may also explain the June figures at 192 threads, which were
+> higher: 1021 for HOTRowex and 685 for ART-OLC. With 64 arenas and one pass, the
+> two gave about 940 and 680 in December. The arena count of the June runs was
+> not recorded.
 
 > **Caveat — node placement.** The HOT, Masstree, and ART *internal nodes* are
-> first-touched by their building thread (none exposes an allocator hook, so
+> first-touched by the thread which inserts (none exposes an allocator hook, so
 > unlike FT's leaf arena they cannot be `mbind`-interleaved); the key copies
-> they validate against *are* interleaved. In this sweep the builder ran on
-> NUMA node 23 (socket 1) in every run, while the first 96 readers sit on
-> socket 0. Forcing the placement with `numactl` moves HOTRowex at 64 threads
-> between 246 (nodes on socket 1) and 323 (nodes on socket 0) Mops/s, against
-> FT-spec's 289 — so which of the two leads at 64 is decided by placement. At
-> 192 threads it makes no difference (737–757 whether interleaved or preferred
-> on either socket).
-
-> **Against the June figures.** The four C++ engines measured 25–35% higher at
-> 192 threads in June (HOTRowex 1021, ART-OLC 685, ART-ROWEX 701, Masstree
-> 267), before the hwloc pinning change; `ft_spec_il` and `qp_il` are where
-> they were (1246 and 938 then). Placement does not account for it (above),
-> and the cause is not established.
+> they validate against *are* interleaved. In October, with the default arena
+> count and one pass, forcing the placement with `numactl` moved HOTRowex at 64
+> threads between 246 and 323 Mops/s, and made no difference at 192. This was not
+> measured again.
 
 ## Multithreaded benchmark — read/write scaling (per engine)
 
@@ -459,14 +520,14 @@ make bench_scale_hotrowex bench_scale_masstree bench_scale_artolc bench_scale_ar
 ENGINES="ft hotrowex masstree artolc artrowex" scripts/run_scale_rw.sh 192
 ```
 
-It is the lone **ROWEX** engine here — readers are optimistic and lock-free
+`bench_scale_hotrowex` is one of two **ROWEX** engines here — readers are optimistic and lock-free
 (they restart on a concurrent structural change) and self-guard HOT's epoch on
 every operation, so unlike the FT/Judy/qp/ART threads they need no explicit
-registration. One asymmetry: **ROWEX has no delete** upstream, so its writer
-churns by `upsert()` (point value-updates that still drive the full ROWEX write
+registration. One asymmetry: **HOT's ROWEX variant has no delete** upstream, so
+its writer churns by `upsert()` (point value-updates that still drive the full ROWEX write
 path) rather than the insert/remove toggling the other engines do — its
-`*_wr` column therefore measures a cheaper operation and is not directly
-comparable; the read columns are.
+`*_wr` column therefore measures a cheaper operation, so do not compare it with
+the others. Compare its reads in the readers-only table below.
 
 Run one engine directly — it prints its RSS (sampled after build) and per
 thread-count throughput; the argument caps the reader thread count:
@@ -533,45 +594,66 @@ copies their values point at — *not* pointers into the shared query buffer),
 every reader validates (FT via `cds_ft_speculative_lookup_key`, ART via
 `loadKey`, HOT via `contentEquals`) and force-reads the returned leaf, so each
 lookup pays a real validating compare against cold memory that is never
-dead-code-eliminated. Two workloads, each filling all 192 cores:
+dead-code-eliminated. Each reader looks up random keys of the whole set, for 3 s.
+Two workloads, each filling all 192 cores:
 
 ![bench_scale read scaling with and without a churn writer, plus RSS:
 HOTRowex leads reads (~1.1× over FT) and footprint (113 MB); FT and FT-QSBR
-are second within ~1% of each other, 1.4× ahead of ART-OLC, ART-ROWEX and
-Masstree; FT's RSS is the largest at 434 MB](figures/scale_rw_reads.png)
+are second within 3% of each other, 1.3–1.5× ahead of BIND9-QP, ART-OLC,
+ART-ROWEX and Masstree; FT's RSS is 353 MB](figures/scale_rw_reads.png)
 
 **1 writer + N readers** — a writer churns insert/remove the whole window;
 readers cap at 191 so reader + writer = 192 threads. Medians (5 runs/cell for
-the two FT builds and HOTRowex, 3 for the others), read Mops/s, FT at
-`ft-txn-integ` @ 9484d87e:
+the two FT builds and HOTRowex, 3 for the others), read Mops/s, FT at edb71fc6:
 
-| Readers | `ft` | `ft_qsbr` | `hotrowex` † | `artolc` | `artrowex` | `masstree` |
-|--------:|-----:|----------:|-------------:|---------:|-----------:|-----------:|
-| 64  | 188 | 179 | 202 | 128 | 129 | 127 |
-| 96  | 280 | 268 | 309 | 191 | 192 | 187 |
-| 128 | 364 | 359 | 410 | 256 | 255 | 249 |
-| 191 | 529 | 532 | **598** | 377 | 373 | 363 |
-| RSS | 434 MB | 419 MB | **113 MB** | 144 MB | 144 MB | 186 MB |
+| Readers | `ft` | `ft_qsbr` | `hotrowex` † | `b9qp` ‡ | `artolc` | `artrowex` | `masstree` |
+|--------:|-----:|----------:|-------------:|---------:|---------:|-----------:|-----------:|
+| 64  | 177 | 180 | 196 | 135 | 128 | 124 | 133 |
+| 96  | 264 | 270 | 292 | 198 | 189 | 185 | 196 |
+| 128 | 349 | 356 | 388 | 268 | 256 | 249 | 254 |
+| 191 | 511 | 526 | **574** | 400 | 380 | 372 | 363 |
+| writer @191, kops/s | 252 | 315 | 5208 † | 197 | 1684 | 1178 | 5668 |
+| RSS | 353 MB | 353 MB | **113 MB** | 715 MB ‡ | 144 MB | 144 MB | 186 MB |
+
+† HOTRowex has no removal. Its writer calls `upsert`, which inserts a key or
+replaces its value. After the first pass every churn key is present, so each
+call only replaces a leaf pointer. So do not compare its writer figure with the
+others. At 191 readers, its writer costs its readers 1%. FT's writer costs FT's
+readers 6%, and Masstree's costs less than 1%.
+
+‡ `b9qp` runs one process per reader count, because libisc caps thread ids at
+512. Its RSS includes the converted query keys of the harness, which the other
+engines do not have.
 
 **Readers only** (`BENCH_NO_WRITER`, no concurrent mutation; readers reach 192).
 Same run counts, read Mops/s:
 
-| Readers | `ft` | `ft_qsbr` | `hotrowex` | `artolc` | `artrowex` | `masstree` |
-|--------:|-----:|----------:|-----------:|---------:|-----------:|-----------:|
-| 64  | 193 | 194 | 202 | 138 | 134 | 136 |
-| 96  | 289 | 291 | 302 | 209 | 199 | 202 |
-| 128 | 382 | 383 | 402 | 276 | 266 | 261 |
-| 192 | 560 | 561 | **610** | 409 | 402 | 373 |
+| Readers | `ft` | `ft_qsbr` | `hotrowex` † | `b9qp` | `artolc` | `artrowex` | `masstree` |
+|--------:|-----:|----------:|-----------:|-------:|---------:|-----------:|-----------:|
+| 64  | 183 | 187 | 199 | 140 | 131 | 134 | 123 |
+| 96  | 273 | 278 | 297 | 212 | 195 | 199 | 183 |
+| 128 | 365 | 366 | 392 | 281 | 263 | 261 | 250 |
+| 192 | 545 | 533 | **595** | 417 | 393 | 385 | 367 |
 
-At 192 the order is **HOTRowex > FT ≈ FT-QSBR > ART-OLC > ART-ROWEX > Masstree**.
-HOTRowex leads reads (~1.1× over FT: 1.09× readers only, 1.13× with the writer)
-and footprint (113 MB), but FT is second and **1.4× ahead of all three
-ART/Masstree variants** — and it is the only engine doing full concurrent
-insert **and** remove under RCU (HOTRowex's ROWEX has no concurrent delete; it
-churns by `upsert`). FT's RSS is the largest (434 MB). About 45 MB of it is the
-default-on ordered list (390 MB with `FT_NO_ORD=1`); and RSS overstates what a
-lookup touches, since the FT allocator keeps per-node metadata in separate
-pages the read path never loads.
+At 192 the order is **HOTRowex > FT ≈ FT-QSBR > BIND9-QP > ART-OLC > ART-ROWEX >
+Masstree**. HOTRowex leads reads (1.09× over FT, readers only) and footprint
+(113 MB), but it has no removal. **Among the engines which support concurrent
+insert and remove, FT reads the fastest**: 1.3× ahead of BIND9-QP, 1.4× ahead of
+both ARTs and 1.5× ahead of Masstree.
+
+FT's RSS is 353 MB. Turning the ordered list off (`FT_NO_ORD=1`) does not lower
+it: this version keeps the per-key record of that list in both cases. RSS
+overstates what a lookup touches, since the FT allocator keeps per-node metadata
+in separate pages the read path never loads.
+
+> **Correction (2026-12-29): `bench_scale_b9qp`.** Its reader compared each query
+> with the query buffer itself, in place of a separate copy of the key, and never
+> read the leaf. HOTRowex had a similar shortcut, fixed earlier (see
+> below). No other engine of these tables still had it. Each leaf now holds its own
+> copy of the key, and the reader reads it. The old and the new reader ran
+> alternating, 3 runs each: at 192 readers the rate goes from 640 to 417 Mops/s.
+> The published tables had no read rate for this engine until now. Its mutator
+> rates change by up to 15%, and ordered iteration by about 1%.
 
 > **This result depended on getting the measurement right.** On top of the
 > earlier fairness fixes — every reader now *validates* against a key copy in a
@@ -598,14 +680,15 @@ pages the read path never loads.
 > concurrent delete. It is therefore **not a drop-in replacement** for a trie
 > that must delete keys (DNS zones, routing tables, caches with eviction…). In
 > this benchmark its writer churns by `upsert` instead of the insert/remove
-> toggling every other engine does, so its read numbers are directly comparable
-> but its workload is strictly easier on the write path. The Fractal Trie
-> supports full concurrent insert **and** remove under RCU.
+> toggling every other engine does. This is easier on the write path. So
+> compare its reads in the readers-only table. The Fractal Trie supports full concurrent insert **and** remove under RCU.
 
-**RCU flavor is genuinely not the variable.** `bench_scale_ft` (membarrier) and
-`bench_scale_ft_qsbr` (`-DBENCH_FT_QSBR`, QSBR — its only diff) now read **within
-~1%** of each other from 96 readers up (readers-only @192: memb 560, QSBR 561;
-with the writer @191: 529 and 532). That is the expected result — the reader brackets one
+**The RCU flavor does not change the read rate.** `bench_scale_ft` (membarrier) and
+`bench_scale_ft_qsbr` (`-DBENCH_FT_QSBR`, QSBR — its only diff) read **within
+3%** of each other from 64 readers up (readers-only @192: memb 545, QSBR 533;
+with the writer @191: 511 and 526). The writer does differ: beside 191 readers it
+does 252 kops/s with membarrier and 315 with QSBR. The cause was not
+investigated. For the reads this is the expected result — the reader brackets one
 `rcu_read_lock`/`unlock` pair around a whole 1000-lookup batch, so the read side
 is amortized to ~nothing under both flavors. An earlier ~13% QSBR deficit was
 *not* the flavor but a benchmark artifact: under QSBR an online registered thread
@@ -628,8 +711,9 @@ interleave either way; opt out of the process interleave with
 
 ### The non-FT concurrent structures
 
-The four non-FT engines in the tables above join the sweep on the same fair
-footing (key copies in the dense arena, validated descent, force-read leaf):
+Besides BIND9's qp-trie, four non-FT engines in the tables above join the sweep
+on the same fair footing (key copies in the dense arena, validated descent,
+force-read leaf):
 
 - `bench_scale_masstree` — **Masstree** (Mao/Kohler/Morris, EuroSys'12;
   kohler/masstree-beta, MIT): a B+tree of tries, optimistic version-validated
@@ -653,24 +737,20 @@ footing (key copies in the dense arena, validated descent, force-read leaf):
   (`artrowex`); its vendored sources are byte-identical to upstream, and its
   Epoche object coexists with ART-OLC's via weak/COMDAT symbols.
 
-Their per-engine read numbers are in the two tables above. Two notes on the
-writer workload: unlike `load-names`, here **ART-ROWEX trails ART-OLC** slightly
-— the random-access write/read churn keeps a writer constantly touching nodes,
-so ROWEX readers pay the node-exclusion wait more often than they save on avoided
-restarts. And the engines differ sharply on **mutator** throughput: Masstree has
-the fastest insert/remove churn (~5700–6700 Kops/s over this sweep), then
-ART-OLC (~1600–1800) and FT (~240–460); HOTRowex's ROWEX has no concurrent
-`remove` at all. So FT trades a modest read deficit (~1.1× behind HOTRowex), a
-slower writer and a larger RSS for being the only engine
-with full concurrent insert **and** remove under RCU at the lowest read-side
-cost.
+Their per-engine read numbers are in the two tables above. The two ARTs are
+level: ART-ROWEX reads 2% less than ART-OLC at 191 and 192 readers. The engines
+differ sharply on **mutator** throughput: Masstree has the fastest insert/remove
+churn (~5700–6700 Kops/s from 64 to 191 readers), then ART-OLC (~1700–1800),
+ART-ROWEX (~1200–1400), FT (~250–460) and BIND9-QP (~200–290). HOTRowex has no
+`remove` at all. So FT trades a slower writer than Masstree and the ARTs, and a
+larger RSS, for its read rate.
 
 ### Mutator throughput vs reader concurrency
 
 The sweep above scales *readers* against one writer; this one **inverts** it —
 fix **one mutator thread** doing insert/replace/remove and scale **readers 0 →
 191** — to show how reader concurrency throttles a single writer. Same binaries
-(`BENCH_MUTATOR=1`); per-op throughput in **kops/s**, median of 3. "Replace" is
+(`BENCH_MUTATOR=1`); per-op throughput in **kops/s**, median of 3 (5 for FT). "Replace" is
 each engine's natural value update where it has one (Judy/qp/ART/Masstree update
 in place; FT's `cds_ft_replace()` swaps in a fresh leaf under the same key and
 RCU-frees the old one), an `upsert` for HOTRowex (no delete), or
@@ -679,7 +759,9 @@ remove+reinsert where there is no value-update API (ART-OLC/ROWEX; BIND9
 
 FT has two rows. `ft` is the library default, which maintains the **ordered
 cell list** on every insert and remove — a feature none of the other engines
-has, and the one that makes FT's ordered iteration the fastest below. `ft`
+has, and the one that makes FT's ordered iteration the fastest below. The list
+links the keys in key order. It uses one small record per key, called a *cell*,
+which the library allocates. `ft`
 (list off) is the same trie with that list disabled (`FT_NO_ORD=1`), the
 configuration for a write-heavy trie that never iterates in key order.
 
@@ -697,24 +779,29 @@ engines start fastest (~10M kops/s) then collapse ~4000–5000× the instant one
 reader appears; RCU (ft, b9qp) and the optimistic/ROWEX tries never collapse,
 staying within one order of magnitude out to 191 readers](figures/mutator_insert.png)
 
+The engines do not do the same work per insert. FT allocates and copies a leaf
+for each insert, and frees it through `call_rcu`. `b9qp`, `artolc`, `artrowex`,
+`masstree` and `hotrowex` insert leaves or values allocated in advance. For HOTRowex, "insert" is an `upsert`: after
+the first pass over the churn keys, it replaces a value and inserts nothing.
+
 **Insert (kops/s)** — readers across the top:
 
 | Engine | 0 | 1 | 16 | 64 | 191 | sync |
 |------------|------:|----:|-----:|----:|----:|:-----|
-| `masstree` | 11246 |11191|10787 |10346| 9133| optimistic |
-| `hotrowex` |  5700 | 5712| 5543 | 5395| 5142| ROWEX |
-| `artolc`   |  3872 | 3544| 2398 | 1915| 1444| OLC |
-| `artrowex` |  3263 | 3007| 2183 | 1830| 1395| ROWEX |
-| `ft` (list off) | 749 | 711 | 624 | 525 | 313 | **RCU** |
-| `ft`       |   493 |  474|  427 |  366|  239| **RCU** |
-| `b9qp`     |   446 |  438|  346 |  290|  210| **RCU** |
-| `judy`     | 10728 |**2**|   14 |  130|  492| rwlock |
-| `qp`       |  9165 |**2**|   11 |   87|  466| rwlock |
-| `art`      | 10250 |**2**|   11 |  120|  470| rwlock |
+| `masstree` | 11231 |11149|10815 |10309| 8687| optimistic |
+| `hotrowex` (`upsert`) | 5691 | 5666| 5424 | 5260| 5109| ROWEX |
+| `artolc`   |  3837 | 3610| 2317 | 1889| 1411| OLC |
+| `artrowex` |  3230 | 3024| 2081 | 1753| 1361| ROWEX |
+| `ft` (list off) | 633 | 607 | 571 | 515 | 341 | **RCU** |
+| `ft`       |   442 |  432|  409 |  369|  261| **RCU** |
+| `b9qp`     |   475 |  469|  378 |  320|  235| **RCU** |
+| `judy`     | 10754 |**2**|   14 |  101|  450| rwlock |
+| `qp`       |  9095 |**2**|   14 |   95|  473| rwlock |
+| `art`      | 10249 |**2**|   11 |  108|  484| rwlock |
 
 **The cliff is the result.** The three **rwlock** engines have the *fastest*
 single-thread mutation (~9–11M ops/s), then **fall off a cliff the instant a
-reader appears** — judy `10728 → 2`, art `10250 → 2`, qp `9165 → 2` kops, a
+reader appears** — judy `10754 → 2`, art `10249 → 2`, qp `9095 → 2` kops, a
 ~4000–5000× collapse — because the writer-preferring rwlock writer must wait for readers, and
 each reader holds the rdlock across a whole 1000-lookup batch. (The noisy partial
 "recovery" at higher reader counts is scheduling churn in the starved regime, not
@@ -722,8 +809,18 @@ a real trend; the rwlock numbers there are not reproducible point-to-point.)
 **RCU and the lock-free concurrent tries do not collapse** — FT, b9qp, Masstree,
 HOTRowex and both ARTs keep mutating within the same order of magnitude all the
 way to 191 readers, because their readers never hold a lock the writer needs.
-Masstree is barely touched (−19% over the whole sweep) and HOTRowex less still
-(−10%); FT halves between 0 and 191 readers (493 → 239) and never starves.
+Masstree loses 23% over the whole sweep; FT loses 41% between 0 and 191 readers
+(442 → 261) and never starves.
+
+**The readers' side of the same runs.** A slower mutator can be the price of
+faster readers, so here is what the 191 readers did beside it, read Mops/s:
+
+| `hotrowex` (`upsert`) | `ft` | `ft` (list off) | `b9qp` | `artrowex` | `masstree` | `artolc` | `qp` | `art` | `judy` |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 567 | 518 | 505 | 386 | 367 | 363 | 362 | 9 | 6 | 4 |
+
+The three rwlock engines starve their readers as well: they serve 4 to 9 Mops/s,
+against 362 to 567 for the others.
 
 ![Replace and remove throughput from 0 to 191 readers, log-scale dumbbells:
 the rwlock engines lose 15–24×, RCU and the optimistic engines degrade gently;
@@ -734,30 +831,44 @@ remove](figures/mutator_replace_remove.png)
 
 | Engine | replace 0 | replace 191 | remove 0 | remove 191 |
 |------------|----------:|------------:|---------:|-----------:|
-| `masstree` |     13071 |       11799 |    12239 |       8530 |
-| `hotrowex` |      6258 |        5570 |   *n/a*  |     *n/a*  |
-| `ft` (list off) | 2346 |       1202 |      921 |        497 |
-| `ft`       |      1410 |         720 |      711 |        364 |
-| `artolc`   |      1221 |        1097 |     1191 |       1002 |
-| `artrowex` |       781 |         756 |     1142 |        982 |
-| `b9qp`     |       464 |         210 |      484 |        221 |
-| `judy`     |     15385 |         769 |     9086 |        404 |
-| `qp`       |     17333 |        1190 |    15927 |        936 |
-| `art`      |     15342 |         851 |    12399 |        520 |
+| `masstree` |     13051 |       11425 |    12209 |       8347 |
+| `hotrowex` |      6206 |        5471 |   *n/a*  |     *n/a*  |
+| `ft`       |      1684 |        1224 |      700 |        482 |
+| `ft` (list off) | 1676 |       1160 |      779 |        516 |
+| `artolc`   |      1214 |        1072 |     1192 |        983 |
+| `artrowex` |       779 |         695 |     1143 |        901 |
+| `b9qp`     |       436 |         221 |      483 |        238 |
+| `judy`     |     15357 |         742 |     9069 |        380 |
+| `qp`       |     17268 |        1155 |    14715 |        868 |
+| `art`      |     15319 |         854 |    12185 |        515 |
 
 Per-op shape follows the mechanism: **Masstree's in-place update makes replace its
-*cheapest* op** (13.1M ops/s, above its own insert and remove — no node split or
-merge). **FT's replace is its cheapest op too** (1410 kops/s, about 3× its
+*cheapest* op** (13.0M ops/s, above its own insert and remove — no node split or
+merge). **FT's replace is its cheapest op too** (1684 kops/s, about 4× its
 insert): `cds_ft_replace()` swaps one leaf and leaves the node structure alone,
-which puts it ahead of both ARTs with no readers. The remove+reinsert engines
-(ART-OLC/ROWEX) pay replace ≈ the harmonic mean of their remove+insert.
-**HOTRowex has no remove** (ROWEX); its insert and replace are both `upsert`.
-**The ordered list costs FT a third of its insert rate and a quarter of its
-remove rate**: with it off, insert is 1.5× faster (749 vs 493), replace 1.7× (2346 vs 1410) and
-remove 1.3× (921 vs 711). (Caveat: the rwlock collapse magnitude is tied to the
+which puts it ahead of both ARTs with no reader and with 191. The ARTs have no
+value update, so their replace is a remove and a reinsert.
+**HOTRowex has no remove**; its insert and replace are both `upsert`.
+**The ordered list costs FT 30% of its insert rate and 10% of its remove rate**
+with no reader (442 vs 633, 700 vs 779). Replace costs the same with the list on
+or off (1684 vs 1676). (Caveat: the rwlock collapse magnitude is tied to the
 reader lock-hold granularity — readers batch 1000 lookups per rdlock here; finer
 locking would starve the writer less, but the qualitative RCU-vs-rwlock gap
 stands.)
+
+> **Against the previous FT version** (9484d87e, same session, alternating runs).
+> With 191 readers, edb71fc6 mutates faster in the default configuration: insert
+> +11% (236 → 261), replace +54% (792 → 1224), remove +23% (392 → 482), while
+> the readers do 1% less (525 → 518). With no reader, replace is 20% faster and
+> insert 10% slower. With the list off and no reader it is slower on all three:
+> insert −14%, replace −28%, remove −16%. With the list off, this version still
+> allocates one cell per key; 9484d87e did not. How much of the loss comes from
+> that was not measured.
+>
+> Other read rates of the default build: with the readers of `bench_scale` alone,
+> edb71fc6 reads 2–4% less than 9484d87e at 64 to 128 readers, and the same at
+> 192. With 191 readers and one writer, it reads 3% less, and so does FT
+> speculative in `qpmulti_ft`.
 
 **Compaction accounting.** Each engine's kops includes whatever maintenance it
 does *inline*: b9qp's `dns_qp_compact(…, NOW)` (when `dns_qp_memusage().fragmented`)
@@ -774,8 +885,8 @@ b9qp pays for staying compact within the figure, FT does not compact.
 the `call_rcu` worker on the mutator's CPU and 404 with the worker on another
 CPU (cross-CPU contention on what the two hand each other). An earlier version
 of this table reported 1340 for FT; that run pinned nothing, the two threads
-happened to share a cache domain, and it reproduces today on four runs out of
-five. At matched placement the transaction-engine FT is slower than that June
+happened to share a cache domain, and in October it reproduced on four runs out
+of five. At matched placement the transaction-engine FT is slower than that June
 library for a lone writer — 21k instructions per update against 4.7k — the
 price of multi-writer-safe updates and of the ordered list.
 
@@ -796,34 +907,36 @@ LD_LIBRARY_PATH=urcu-build/src/.libs FT_ORD=1 FT_BENCH_COMPACT=1 FT_BATCH=64 \
 ```
 
 ![Ordered iteration scaling, log scale: every engine is near-linear from 1 to
-192 threads; FT's batched cell gather leads at 89,855 next-Mops/s at 192
-threads, ~3.1× HOTRowex and ~6.0× BIND9-QP; the key-materializing judy/qp
+192 threads; FT's batched cell gather leads at 90,147 next-Mops/s at 192
+threads, ~3.1× HOTRowex and ~6.1× BIND9-QP; the key-materializing judy/qp
 cursors sit lowest](figures/ordered_iteration.png)
 
-Median of 3, next Mops/s — readers across the top (FT at `ft-txn-integ` @
-9484d87e):
+Median of 3 (5 for FT), next Mops/s — readers across the top (FT at edb71fc6):
 
 | Engine | 1 | 16 | 64 | 192 | traversal |
 |------------|------:|------:|-------:|-------:|:----------|
-| **`ft`**   | **500** | **7979** | **32081** | **89855** | **batched cell gather, compacted (phys-next MLP; cell-native, no node touch)** |
-| `hotrowex` |   176 |  2846 | 10977 | 29007 | inlined header-template + contiguous leaves |
-| `b9qp`     |    92 |  1468 |   5609 |  14963 | `dns_qpiter` `.so` call + DFS-compacted chunks |
-| `art`      |    22 |   322 |   1272 |   3772 | recursive callback |
-| `masstree` |    17 |   270 |   1078 |   3041 | B+tree leaf scan |
-| `artolc`   |    14 |   226 |    889 |   2583 | range-into-buffer |
-| `artrowex` |    12 |   198 |    787 |   2258 | range-into-buffer |
-| `judy`     |   5.3 |    88 |    355 |    981 | JSLN cursor (materializes key) |
-| `qp`       |   4.9 |    77 |    306 |    931 | Tnextl cursor (materializes key) |
+| **`ft`**   | **501** | **7995** | **32118** | **90147** | **batched cell gather, compacted (phys-next MLP; cell-native, no node touch)** |
+| `hotrowex` |   176 |  2859 | 11005 | 28997 | inlined header-template + contiguous leaves |
+| `b9qp`     |    90 |  1441 |   5524 |  14744 | `dns_qpiter` `.so` call + DFS-compacted chunks |
+| `art`      |    22 |   321 |   1269 |   3765 | recursive callback |
+| `masstree` |    17 |   273 |   1092 |   3033 | B+tree leaf scan |
+| `artolc`   |    14 |   225 |    884 |   2553 | range-into-buffer |
+| `artrowex` |    12 |   196 |    763 |   2142 | range-into-buffer |
+| `judy`     |   5.3 |    88 |    352 |    979 | JSLN cursor (materializes key) |
+| `qp`       |   4.8 |    77 |    305 |    935 | Tnextl cursor (materializes key) |
+
+`hotrowex` does not support removal.
 
 (`b9qp`'s 192-reader point is a separate `BENCH_THREADS=192` run: libisc caps
 thread ids at 512, which the sweep's cumulative reader count passes there.)
 
 **The batched FT row moves with where the linker puts the caller's loop.** The
-harness's `ft_iterate()` is the same 208 instructions in two builds of this
-benchmark that differ only in an unrelated writer function ahead of it, which
+harness's `ft_iterate()` is the same 208 instructions in two October builds of
+this benchmark (FT at 9484d87e) that differ only in an unrelated writer function ahead of it, which
 shifted its address by 0x120 bytes. Same library, same pinning, three runs
 each within 0.3%: 443 and 500 Mops/s on one thread, 79,298 and 89,855 at 192.
-The table is the current build. The two un-batched FT configurations moved by
+The table above matches the faster of the two. The two FT configurations without
+batching (the ordered-list and compaction rows of the next table) moved by
 1% and 3% between the same two builds.
 
 **FT is the fastest ordered iterator** — ~3.1× over hotrowex at 192T, a full
@@ -832,16 +945,19 @@ steps on the same 1M-key set; the first row is the June measurement of the
 pre-cell cursor, which today's library no longer has a configuration for, and
 the other three are current:
 
-![How FT ordered iteration got 257× faster, log-scale bars: cds_ft_next descent
-350 → ordered cell list 7,260 (×20.7) → compaction 18,351 (×2.5) → batched
-gather 89,855 Mops/s (×4.9)](figures/ft_iter_steps.png)
+![How FT ordered iteration got 258× faster, log-scale bars: cds_ft_next descent
+350 → ordered cell list 7,067 (×20.2) → compaction 16,699 (×2.4) → batched
+gather 90,147 Mops/s (×5.4)](figures/ft_iter_steps.png)
 
 | FT ordered-scan config | 192T Mops/s | what changed |
 |---|--:|:--|
 | `cds_ft_next` descent (pre-cell, June) | 350 | re-descend per step (the old result) |
-| + ordered cell list (`FT_ORD`) | 7260 | O(1) cell hop; cells still in insert order |
-| + compaction (`FT_BENCH_COMPACT`) | 18351 | cells packed in key order → contiguous walk |
-| + batched gather (`FT_BATCH=64`) | **89855** | one call per batch + phys-next MLP; cell-native (no node touch) |
+| + ordered cell list (`FT_ORD`) | 7067 | O(1) cell hop; cells still in insert order |
+| + compaction (`FT_BENCH_COMPACT`) | 16699 | cells packed in key order → contiguous walk |
+| + batched gather (`FT_BATCH=64`) | **90147** | one call per batch + phys-next MLP; cell-native (no node touch) |
+
+The compacted, un-batched row is 9% below what 9484d87e does in the same session
+(18414 at 192 threads). The cause is not known.
 
 The final step folds three things into `cds_ft_cell_next_batch`: it amortizes the
 library-call boundary over a whole batch; it predicts the physically-next cell
@@ -859,9 +975,9 @@ when the consumer wants the value, via `cds_ft_cell_node()`; the key via
 `cds_ft_cell_get_key()`.
 
 **Two findings.** (1) **Ordered iteration is embarrassingly parallel** — every
-engine scales near-linearly (~160–190× from 1 to 192 threads): a full traversal
+engine scales near-linearly (about 160–195× from 1 to 192 threads): a full traversal
 is read-only and touches no shared mutable state, so threads stream the structure
-independently, bounded mainly by memory bandwidth. (2) **What wins is contiguity
+independently. (2) **What wins is contiguity
 plus a tight inner loop, not the data structure.** The old "cursor engines
 re-descend, so they lose" framing was an artifact of the *un-compacted,
 per-element* FT cursor. Once the cells are compacted (contiguous in key order) the
@@ -870,14 +986,13 @@ amortized by a batched fill, and the dependent `ord_next` load is broken by a
 `cmm_ptr_eq` physical-next prediction (the next cell is `cur + 32 B`, validated,
 so its body load issues off arithmetic rather than waiting on the pointer load),
 the gather pipelines (MLP) and streams faster than even HOTRowex's fully-inlined
-header-template scan. `b9qp` leads the non-FT engines on the strength of its
+header-template scan. `b9qp` comes third, after HOTRowex, on the strength of its
 DFS-compacted chunk layout despite paying an un-inlined `dns_qpiter_next` call per
 step — exactly the call boundary FT's batched iterator amortizes away.
 
 **The cell scheme + compaction are required for the headline number.** It is the
-*batched, compacted* path (`FT_ORD=1 FT_BENCH_COMPACT=1 FT_BATCH=64`, lib built
-`-DFEATURE_FT_ORD_CELL`); the plain `cds_ft_for_each_rcu` cursor on an
-un-compacted trie is ~12× slower (the 7260 row). Compaction trades RSS and a
+*batched, compacted* path (`FT_ORD=1 FT_BENCH_COMPACT=1 FT_BATCH=64`); the plain `cds_ft_for_each_rcu` cursor on an
+un-compacted trie is ~13× slower (the 7067 row). Compaction trades RSS and a
 one-time pack for the scan speed, so it suits read-mostly / snapshot scans rather
 than churning tries. The batched walk is hidden behind a drop-in macro,
 `cds_ft_for_each_batched_rcu(ft, cell, buf, cap)` (iterator-free: a hidden cell
@@ -929,50 +1044,58 @@ compare, the API contract, mirroring qp's `leaf_qpkey`+`qpkey_compare`) and
 column, readers across:
 
 ![qpmulti_ft in bind9's event loop, two panels: on the miss-heavy read-only
-sweep qp leads FT speculative ~4% at 192 readers; with concurrent mutators FT
-speculative is level to 1.4× ahead](figures/qpmulti_ft.png)
+sweep qp leads FT speculative ~6% at 192 readers; with concurrent mutators FT
+speculative goes from 1.3× ahead at 1 reader to 4% behind at 191](figures/qpmulti_ft.png)
 
-Median of 3 runs with `ISC_TASK_WORKERS=192` (6 for `qp`, which runs in both
-the speculative and the eager process), FT at `ft-txn-integ` @ 9484d87e.
+Median of 5 runs with `ISC_TASK_WORKERS=192` (10 for `qp`, which runs in both
+the speculative and the eager process), FT at edb71fc6.
 
 **Read-only:**
 
 | readers | `qp` | FT eager | FT speculative |
 |--:|--:|--:|--:|
-| 1   | 2.6 | 2.4 | 2.4 |
-| 16  | 45.0 | 43.2 | 44.0 |
-| 64  | 180 | 172 | 175 |
-| **192** | **534** | **498** (0.93×) | **515** (0.96×) |
+| 1   | 2.6 | 2.4 | 2.5 |
+| 16  | 46.1 | 43.1 | 44.2 |
+| 64  | 183 | 172 | 176 |
+| **192** | **542** | **495** (0.91×) | **511** (0.94×) |
 
 **Mutate + read** (N readers alongside 192−N mutators; the FT mutators
-serialize on an application mutex, as `dns_qpmulti`'s do on its writer mutex):
+serialize on an application mutex, as `dns_qpmulti`'s do on its writer mutex).
+Reads are in Mops/s, mutations in kops/s. The ratios compare FT reads with `qp`
+reads:
 
-| readers | `qp` | FT eager | FT speculative |
-|--:|--:|--:|--:|
-| 1   | 1.4 | 1.8 (1.29×) | 2.0 (1.43×) |
-| 16  | 36.1 | 37.3 | 38.2 (1.06×) |
-| 64  | 149 | 149 | 152 (1.02×) |
-| **191** | **455** | **452** (0.99×) | **466** (1.02×) |
+| readers | `qp` reads | FT eager reads | FT speculative reads | `qp` mutations | FT eager mutations | FT speculative mutations |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1   | 1.5 | 1.8 (1.21×) | 2.0 (1.32×) | 146 | 50 | 50 |
+| 16  | 36.9 | 36.6 (0.99×) | 37.4 (1.01×) | 112 | 71 | 68 |
+| 64  | 150 | 149 (0.99×) | 152 (1.01×) | 94 | 78 | 76 |
+| **191** | **467** | **439** (0.94×) | **450** (0.96×) | **128** | **214** | **216** |
 
-**Two findings.** (1) **Speculative is FT's best fair mode — it beats or ties
-eager at every point.** Eager compares every key byte against the compressed-node encoding at
-each level; speculative skips those compares and pays a *single* validation memcmp
-at the leaf, and that wins even at a 50% miss rate. (2) **The result is
-workload-dependent.** On the miss-heavy read-only sweep FT trails `qp` ~4% — qp's
-sparse-branch descent exits early on a miss, while FT's speculative descent runs to
-a candidate leaf before the validating compare rejects it. Under write contention
-FT pulls level or ahead (1.02–1.43×, largest when mutators dominate) because its RCU read
-path dirties no shared memory while qp's write-shares. This is the same mechanism
-as the 100%-hit `load-names` result (FT ~1.4×) seen from the *other* end of the
-hit-rate axis: **FT wins hit-heavy and write-contended; qp wins miss-heavy
-read-only.**
+The `loop` column divides the reads by the time of the slowest thread, mutators
+included. The `raw` column, which divides by the time spent reading, gives FT
+speculative 1.32×, 1.01×, 0.97× and 0.94× of `qp`'s reads in these four rows. So
+at 64 readers the two are level, within 3% either way.
+
+**Two findings.** (1) **Speculative is FT's best fair mode — its readers beat
+eager's at every point.** Eager compares every key byte against the
+compressed-node encoding at each level; speculative skips those compares and pays
+a *single* validation memcmp at the leaf, and that wins even at a 50% miss rate.
+(2) **The result is workload-dependent.** On this miss-heavy read-only sweep FT
+trails `qp` by about 6%. A likely reason, not measured: qp's sparse-branch descent
+can exit early on a miss, while FT's speculative descent runs to a candidate leaf
+before the validating compare rejects it. With mutators, read the two rates
+together. At 1 reader FT reads 1.3× faster, but its 191 mutators do a third of
+qp's updates. The two do not lock the same way: `qp` takes its writer mutex once
+per 4 updates, FT once per update. How much this explains was not measured.
+At 191 readers and one mutator FT reads 4–6% slower and does 1.7× the updates.
+With 100% hits, FT reads faster than BIND9-QP: 1.3× in `bench_scale` and 1.2× in
+`load-names`. Those tests also differ from this one in more than the hit rate.
 
 > The speculative path **must validate the candidate** — `cds_ft_lookup_candidate_key`
 > returns the unvalidated descent result, so counting any non-NULL candidate as a hit
-> both miscounts misses and skips the compare qp performs, inflating FT ~14% and
-> falsely showing it ahead on read-only. `FT_RAW_CANDIDATE=1` runs that unvalidated
-> path as a (non-comparable) ceiling: ~527/517 Mops/s read-only/mut+read at the top
-> (June figure, not re-measured).
+> both miscounts misses and skips the compare qp performs. In June, this inflated
+> FT by about 14% and showed it ahead of `qp` on the read-only sweep.
+> `FT_RAW_CANDIDATE=1` runs that unvalidated path. This was not measured again.
 
 ## Bidirectional RCU list scaling — `bench_list_scale`
 
