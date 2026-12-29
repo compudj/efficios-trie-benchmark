@@ -44,11 +44,18 @@
 /* BIND9's byte-to-bit lookup table; initialized by dns_lib_initialize(). */
 extern uint16_t dns_qp_bits_for_byte[];
 
-/* Leaf storing the original key bytes so makekey can reconstruct the qpkey. */
+/*
+ * The object which the trie stores for each key.  It holds a copy of the key,
+ * in qpkey form, which makekey returns.  dns_qp_getkey() compares the query
+ * with that copy, so each successful lookup reads this object.  All of them,
+ * churn keys included, are in one bench_arena.
+ */
 struct bind9_leaf {
-	size_t raw_len;
-	char raw_key[];
+	size_t len;
+	unsigned char qpkey[];
 };
+
+static struct bench_arena bind9_leaf_arena;
 
 static dns_qpkey_t qp_lookup_keys[N_KEYS];
 static size_t      qp_lookup_lens[N_KEYS];
@@ -66,7 +73,7 @@ static dns_qpmulti_t *g_bind9_qp;
  * we only have to free what we put in it (the qpmulti, via
  * dns_qpmulti_destroy()), and libisc's shutdown rcu_barrier() drains the
  * deferred reclamation before its INSIST(isc_mem_inuse(ctx) == 0).  This
- * mirrors load-names.  (bind9_leaf objects below are plain calloc(), not isc
+ * mirrors load-names.  (bind9_leaf objects below come from bench_arena, not isc
  * memory, so they don't count toward isc_mem_inuse.)
  */
 
@@ -113,15 +120,11 @@ bench_qp_detach(void *uctx, void *pval, uint32_t ival)
 static size_t
 bench_qp_makekey(dns_qpkey_t key, void *uctx, void *pval, uint32_t ival)
 {
-	(void)uctx; (void)pval;
-	if (ival < N_KEYS) {
-		memcpy(key, qp_lookup_keys[ival], qp_lookup_lens[ival]);
-		return qp_lookup_lens[ival];
-	} else {
-		uint32_t cidx = ival - N_KEYS;
-		memcpy(key, qp_churn_keys[cidx], qp_churn_lens[cidx]);
-		return qp_churn_lens[cidx];
-	}
+	const struct bind9_leaf *leaf = pval;
+
+	(void)uctx; (void)ival;
+	memcpy(key, leaf->qpkey, leaf->len);
+	return leaf->len;
 }
 
 static void
@@ -138,6 +141,24 @@ static const dns_qpmethods_t bench_qp_methods = {
 	.triename = bench_qp_triename,
 };
 
+/* Rounded up to keep every leaf in the arena aligned. */
+static size_t bind9_leaf_size(size_t len)
+{
+	const size_t align = __alignof__(struct bind9_leaf);
+
+	return (sizeof(struct bind9_leaf) + len + align - 1) & ~(align - 1);
+}
+
+static struct bind9_leaf *bind9_leaf_new(const dns_qpkey_t key, size_t len)
+{
+	struct bind9_leaf *leaf = bench_arena_alloc(&bind9_leaf_arena,
+		bind9_leaf_size(len), __alignof__(struct bind9_leaf));
+
+	leaf->len = len;
+	memcpy(leaf->qpkey, key, len);
+	return leaf;
+}
+
 static void b9qp_build(void)
 {
 	for (unsigned int i = 0; i < N_KEYS; i++)
@@ -147,26 +168,19 @@ static void b9qp_build(void)
 		qp_churn_lens[i] = raw_to_qpkey(qp_churn_keys[i],
 			churn_keys[i], churn_lens[i]);
 
-	for (unsigned int i = 0; i < N_KEYS; i++) {
-		struct bind9_leaf *leaf = calloc(1, sizeof(*leaf) + str_lens[i]);
-		if (!leaf) {
-			fprintf(stderr, "OOM allocating bind9_leaf\n");
-			abort();
-		}
-		leaf->raw_len = str_lens[i];
-		memcpy(leaf->raw_key, str_keys[i], str_lens[i]);
-		bind9_lookup_leaves[i] = leaf;
-	}
-	for (int i = 0; i < CHURN_KEYS; i++) {
-		struct bind9_leaf *leaf = calloc(1, sizeof(*leaf) + churn_lens[i]);
-		if (!leaf) {
-			fprintf(stderr, "OOM allocating bind9_leaf\n");
-			abort();
-		}
-		leaf->raw_len = churn_lens[i];
-		memcpy(leaf->raw_key, churn_keys[i], churn_lens[i]);
-		bind9_churn_leaves[i] = leaf;
-	}
+	size_t arena_bytes = 0;
+	for (unsigned int i = 0; i < N_KEYS; i++)
+		arena_bytes += bind9_leaf_size(qp_lookup_lens[i]);
+	for (int i = 0; i < CHURN_KEYS; i++)
+		arena_bytes += bind9_leaf_size(qp_churn_lens[i]);
+	bench_arena_init(&bind9_leaf_arena, arena_bytes);
+
+	for (unsigned int i = 0; i < N_KEYS; i++)
+		bind9_lookup_leaves[i] = bind9_leaf_new(qp_lookup_keys[i],
+			qp_lookup_lens[i]);
+	for (int i = 0; i < CHURN_KEYS; i++)
+		bind9_churn_leaves[i] = bind9_leaf_new(qp_churn_keys[i],
+			qp_churn_lens[i]);
 
 	/* Main thread is tid 0 (reserved); readers/writers start at 1. */
 	isc__tid_init(0);
@@ -219,8 +233,11 @@ static void b9qp_reader_batch(void *ctx, uint64_t *seed)
 		unsigned int idx = xorshift64(seed) % N_KEYS;
 		void *pval = NULL;
 		uint32_t ival = 0;
-		dns_qp_getkey(&qpr, qp_lookup_keys[idx], qp_lookup_lens[idx],
-			&pval, &ival);
+		if (dns_qp_getkey(&qpr, qp_lookup_keys[idx], qp_lookup_lens[idx],
+				&pval, &ival) == ISC_R_SUCCESS)
+			/* Read the leaf, as the FT, HOTRowex, ART-OLC and Masstree readers do. */
+			asm volatile("" :: "r"(*(const volatile uint8_t *)pval)
+				: "memory");
 	}
 	dns_qpread_destroy(g_bind9_qp, &qpr);
 	rcu_quiescent_state();
