@@ -82,16 +82,34 @@ build and query), `FT_DUMP_STATS`, `N_KEYS` / `WARMUP` / `RUNS` (compile-time).
 
 ### Results across datasets (1M keys, single thread)
 
-Lookup time, ns/op: the median of 3 runs, each the best of `RUNS` timed passes
-after `WARMUP`, every run pinned and node-bound (`numactl --physcpubind=40
---membind=5`), on the hardware below (2× EPYC 9654; `cuckoo`, `art`,
-`masstree`, `rax` built `-O3` — `cuckoo` and `rax` also `-flto`, `cuckoo` with
-2 MiB hugepages; every other engine, including FT, is `-O2`, which it
-saturates: `-O3`/LTO move them <2% — see opt-level note below). FT is the
-transaction-engine tree, `ft-txn-integ` @ 9484d87e. Raw per-run data:
-`scripts/one_st_lookup.csv` (its `ft_*_june` rows are the same harness linked
-against the June `fractal-trie-dev` library, 80a7013f, as an A/B).
-**How to read these tables.** The comparison that matters is among the engines
+Lookup time in ns/op, measured on 2026-12-29 on the hardware below (2× EPYC
+9654). Each cell is the median of 7 runs for FT, and of 3 runs for the other
+engines. Every run was pinned and node-bound (`numactl --physcpubind=40
+--membind=5`).
+
+A run does 3 untimed rounds (`WARMUP`), then 10 timed rounds (`RUNS`). For
+integer keys, a run counts as its best round, which is what the program prints.
+For string keys, it counts as its median round. A preloaded library
+(`scripts/one_st_rounds.c`) recorded the time of each round, and read the
+hardware counters around it.
+
+Build flags:
+- `art` and `masstree`: `-O3`.
+- `rax`: `-O3 -flto`.
+- `cuckoo`: `-O3 -flto`, with 2 MiB hugepages.
+- Every other engine, FT included: `-O2`. `-O3` and LTO change them by less than
+  2% (see the opt-level note below).
+
+FT is `fractal-trie-dev` at edb71fc6. The rows marked 9484d87e are the previous
+version, whose runs alternated with it. Raw per-run data:
+`scripts/one_st_2026_12.csv`. The older `scripts/one_st_lookup.csv` holds the
+runs of October to 2026-12-14.
+
+**How to read these tables.** FT has two lookup modes, and both return validated
+results. `ft_eager` compares the compressed key bytes at each step. `ft_spec`
+skips them on the way down, and compares the whole key once at the end.
+
+The comparison that matters is among the engines
 that support concurrent readers and writers: `ft_spec` / `ft_eager` (RCU),
 `artolc`, `masstree` and `cuckoo` (built `MULTITHREADING`; its API has no
 delete). The rest — `hot` (its single-threaded variant), `wormhole` (through
@@ -100,59 +118,93 @@ single-threaded structures, there as references for what a lookup
 costs without any concurrency support. The concurrent variants of HOT, ART and
 qp are measured in the multithreaded sections below.
 
-Every engine now runs on every dataset — the byte-keyed engines key integers as
-big-endian bytes; `judysl` (string radix) and `judyl` (integer array) are the
-two split-out Judy variants, `judyhs` is Judy's hash array.
+**FT runs at two speeds on `dns` and `paths`.** The same binary on the same keys
+is usually slow. Sometimes a lookup takes 11–15% less time. The speed can change
+in the middle of a run. The tables show the slow speed:
+
+| Engine, dataset     | slow | fast                           |
+|---------------------|-----:|-------------------------------:|
+| `ft_spec`, `dns`    |  125 |                            106 |
+| `ft_spec`, `paths`  |  146 | 127 (seen in other runs only)  |
+| `ft_eager`, `dns`   |  189 |                            168 |
+| `ft_eager`, `paths` |  218 |                            194 |
+
+`ft_spec` spent 5 of its 70 timed rounds on `dns` at the fast speed. The best of
+10 rounds can therefore show the fast speed when most of the run was slow. For
+this reason the string tables use the median round.
+
+The cause is not known. Both speeds have the same instructions, branch misses and
+L2 misses. At the slow speed, fewer L2 misses hit the L3, and more go to memory.
+The L3 counters showed no other user of that L3. Without FT's own prefetches the
+two speeds remain, but on `dns` the fast one is more frequent (11 of 24 runs,
+against 1 of 24). Turning the hardware prefetchers off did not bring the fast
+speed back, in 3 runs per setting. How the L3 chooses which lines to keep may be
+the cause. This is not proven.
+
+Every engine runs on every dataset, except two Judy variants: `judysl` takes only
+strings, and `judyl` only integers. `judyhs` is Judy's hash array. The byte-keyed
+engines store an integer as big-endian bytes.
 
 **String keys** (`dns` DNS names, `dict` words, `paths` filesystem paths),
 fastest-first by `dns`:
 
-![Single-threaded string-key lookup latency: hot fastest (74–108 ns) with
-wormhole, qp and ft_spec close behind; rax and cuckoo slowest at ~3×; FT's
-ft_spec beats ft_eager on every dataset](figures/st_lookup_strings.png)
+![Single-threaded string-key lookup latency. hot is fastest on dns and paths
+(100 and 75 ns), and wormhole on dict (102 ns). ft_spec takes 118–146 ns and beats
+ft_eager on every dataset. rax and cuckoo are slowest
+(279–333 ns).](figures/st_lookup_strings.png)
 
-| Engine     | `dns` | `dict` | `paths` |
-|------------|------:|-------:|--------:|
-| `hot`      |    98 |    108 |      74 |
-| `wormhole`†|   114 |    102 |     113 |
-| `qp`       |   122 |    132 |     182 |
-| `ft_spec`  |   123 |    115 |     145 |
-| `judyhs`‡  |   143 |    120 |     147 |
-| `ft_eager` |   166 |    169 |     210 |
-| `art`      |   184 |    168 |     219 |
-| `judysl`   |   201 |    249 |     263 |
-| `artolc`   |   212 |    210 |     243 |
-| `masstree` |   232 |    190 |     208 |
-| `rax`      |   297 |    277 |     326 |
-| `cuckoo`   |   334 |    301 |     330 |
+| Engine                |   `dns` |  `dict` | `paths` |
+|-----------------------|--------:|--------:|--------:|
+| `hot`                 |     100 |     107 |      75 |
+| `wormhole`†           |     116 |     102 |     119 |
+| `qp`                  |     123 |     134 |     183 |
+| `ft_spec`             |     125 |     118 |     146 |
+| `ft_spec`, 9484d87e   |     124 |     117 |     148 |
+| `judyhs`‡             |     144 |     120 |     141 |
+| `ft_eager`            |     189 |     175 |     218 |
+| `ft_eager`, 9484d87e  |     188 |     171 |     212 |
+| `art`                 |     191 |     173 |     222 |
+| `judysl`              |     202 |     254 |     261 |
+| `artolc`              |     210 |     207 |     239 |
+| `masstree`            |     231 |     191 |     208 |
+| `rax`                 |     297 |     279 |     327 |
+| `cuckoo`              |     333 |     302 |     331 |
+
+One of the three `hot` runs on `paths` took 117 ns, the two others 74 and 75. The
+cause is not known. Instructions, L2 misses and demand loads from the L3 were the
+same as in a fast run. Demand loads from memory rose by only 0.02 per lookup. The
+hardware prefetchers fetched different amounts from memory.
 
 **Integer keys** (`u32/u64` × `d`ense sequential / `s`parse random),
 fastest-first by `u64d`:
 
 ![Single-threaded integer-key lookup latency. judyl and art win dense
-keys (11 ns) but slow down 3.5–6× on sparse keys. ft_spec runs 16–35 ns and
+keys (11–13 ns) but slow down 3.4–6× on sparse keys. ft_spec runs 17–35 ns and
 is fastest on sparse keys. qp runs 24–25 ns dense and 76–81 ns sparse.
-masstree and cuckoo trail.](figures/st_lookup_ints.png)
+masstree is slowest on sparse keys (168–169 ns), and cuckoo on dense keys
+(95–117 ns).](figures/st_lookup_ints.png)
 
-| Engine     | `u32d` | `u32s` | `u64d` | `u64s` |
-|------------|-------:|-------:|-------:|-------:|
-| `judyl`    |     11 |     38 |     11 |     64 |
-| `art`      |     11 |     46 |     12 |     48 |
-| `ft_spec`  |     16 |     35 |     17 |     35 |
-| `ft_eager` |     14 |     43 |     17 |     45 |
-| `hot`      |     20 |     50 |     20 |     49 |
-| `artolc`   |     22 |     97 |     23 |     99 |
-| `qp`       |     24 |     76 |     25 |     81 |
-| `rax`      |     29 |     85 |     29 |     94 |
-| `judyhs`‡  |     24 |     47 |     38 |     78 |
-| `wormhole`†|     35 |     88 |     38 |     91 |
-| `masstree` |     46 |    173 |     47 |    171 |
-| `cuckoo`   |     95 |     98 |    117 |     98 |
+| Engine                |  `u32d` |  `u32s` |  `u64d` |  `u64s` |
+|-----------------------|--------:|--------:|--------:|--------:|
+| `judyl`               |      11 |      38 |      11 |      64 |
+| `art`                 |      11 |      47 |      13 |      49 |
+| `ft_spec`             |      17 |      35 |      18 |      34 |
+| `ft_spec`, 9484d87e   |      16 |      35 |      17 |      35 |
+| `ft_eager`            |      16 |      46 |      18 |      48 |
+| `ft_eager`, 9484d87e  |      14 |      43 |      17 |      45 |
+| `hot`                 |      20 |      50 |      20 |      49 |
+| `artolc`              |      22 |      98 |      23 |      99 |
+| `qp`                  |      24 |      76 |      25 |      81 |
+| `rax`                 |      29 |      84 |      29 |      94 |
+| `wormhole`†           |      35 |      87 |      37 |      90 |
+| `judyhs`‡             |      24 |      46 |      38 |      78 |
+| `masstree`            |      47 |     169 |      47 |     168 |
+| `cuckoo`              |      95 |      98 |     117 |      98 |
 
 † `wormhole` is the separate **GPL-3.0** binary (`bench_wormhole_gpl [dataset]`),
-never linked into `bench_one_st`; shown here for comparison. A trie of hash
-tables — distribution-sensitive like the hashes (dense ints ~34–38 ns, sparse
-~90), mid-pack on strings.
+never linked into `bench_one_st`; shown here for comparison. It is a trie of hash
+tables. It is among the three fastest engines on strings. On integers it is in
+the slower half: 35–37 ns dense, 87–90 ns sparse.
 
 ‡ **`judyhs` is hash-based — not order-preserving** (no ordered iteration or
 range queries). Every other engine here keeps keys ordered and supports an O(n)
@@ -162,57 +214,68 @@ in a sorted linked list and exposes `ct_iter_goto` lower-bound seek +
 `ct_iter_next` forward iteration).
 
 Takeaways:
-- **Among the concurrency-capable engines FT is the fastest on every
-  dataset** (`ft_spec` on six, `ft_eager` on `u32d`), winning all seven
-  against each of `artolc`, `masstree` and `cuckoo`; the next-fastest of those
-  is 1.4–2.8× slower (`dns`: `artolc` 212 vs 123; `u64s`: `cuckoo` 98 vs 35).
-  Against the fastest single-threaded engine, `ft_spec` is 1.1–1.3× on `dns` /
-  `dict`, 2.0× on `paths` and 1.5× on dense integers. On sparse integers
-  `ft_spec` is the fastest engine of all: 35 ns, against 38 (`judyl`) on
-  `u32s` and 48 (`art`) on `u64s`.
-- **FT's two validating modes**: `ft_spec` (speculative — skip-compressed
-  encoding, one end-of-walk `memcmp`) is the better default, beating `ft_eager`
-  (eager-optimized — per-step exact compares on compressed bytes) on strings
-  (`dns` 123 vs 166) and sparse integers (`u64s` 35 vs 45); on dense integers
-  the two are level (`u64d` 17 vs 17) or `ft_eager` is ahead (`u32d` 14 vs
-  16). Both return validated results — `ft_cand` (the raw,
-  *unvalidated* candidate primitive) is excluded from these tables since it skips
-  the compare every other engine pays.
+- **Among the engines that support concurrency, FT is the fastest on every
+  dataset** (`ft_spec` on six, `ft_eager` on `u32d`). The next-fastest of
+  `artolc`, `masstree` and `cuckoo` takes 1.3–2.9× the time (`dns`: `artolc`
+  210 vs 125; `u64s`: `cuckoo` 98 vs 34).
+  Against the fastest single-threaded engine, `ft_spec` takes 1.2–1.3× the time
+  on `dns` / `dict`, 1.9× on `paths` and 1.6× on dense integers. On sparse
+  integers `ft_spec` is the fastest engine of all: 35 ns against 38 (`judyl`) on
+  `u32s`, and 34 against 49 (`art`, `hot`) on `u64s`.
+- **edb71fc6 against 9484d87e, the previous version.** `ft_spec` has the same
+  speed: within 4% on every dataset, in either direction. `ft_eager` is slower:
+  11% on `u32d` (14.3 → 15.9), 6–7% on sparse integers, 2–3% on `u64d`, `dict`
+  and `paths`, and under 1% on `dns`. The cause was not investigated. Both use
+  less memory: the RSS of `ft_spec` went from 405 to 360 MB on `dns`, and from
+  206 to 149 MB on `u32d`.
+- **FT's two validating modes**: `ft_spec` is the better default. It beats
+  `ft_eager` on strings (`dns` 125 vs 189) and on sparse integers (`u64s` 34 vs
+  48). On dense integers the two are close (`u64d` 17.6 vs 17.9, `u32d` 16.5 vs
+  15.9). `ft_cand`, the raw candidate primitive, is not in these tables: it skips
+  the compare which every other engine pays.
 - **`qp` slows down about 3× on sparse integers** (`u64`: 25 → 81 ns). An
   earlier version said it was insensitive to the key distribution, at
   ~13 ns on all four sets. That came from a harness bug: see the
   correction below.
-- **`judyl` wins dense integers** (11 ns) but collapses on sparse (64); **`judyhs`
+- **`judyl` and `art` win dense integers** (11–13 ns). `judyl` collapses on
+  `u64s` (64); **`judyhs`
   beats `judysl` on strings** (hash suits these distributions better than the
-  radix tree), and **`hot` has the fastest string lookups** (74–108 ns).
-- **`rax` (Valkey's radix tree) is second-slowest on strings** (277–326 ns,
-  2.3–2.4× `ft_spec`) and in the lower half on integers (29 ns dense, 85–94
+  radix tree), and **`hot` has the fastest string lookups** on `dns` and `paths` (100
+  and 75 ns); `wormhole` leads on `dict` (102 against 107).
+- **`rax` (Valkey's radix tree) is second-slowest on strings** (279–327 ns,
+  2.2–2.4× `ft_spec`) and in the lower half on integers (29 ns dense, 84–94
   sparse): a byte-at-a-time descent over individually `malloc`'d nodes, with a
-  `memchr` over each node's edge bytes. Its RSS is lower — 230 MB on `dns`
-  against `ft_spec`'s 404 MB (glibc `malloc` here, not Valkey's jemalloc) —
+  `memchr` over each node's edge bytes. Its RSS is lower — 233 MB on `dns`
+  against `ft_spec`'s 360 MB (glibc `malloc` here, not Valkey's jemalloc) —
   but RSS is not the cache-hot working set: FT's strided allocator keeps
   per-node metadata in separate pages that a lookup never touches, so what
   decides speed is already in the latency column.
 - **`cuckoo` is slowest on strings and dense integers** (its trie nodes live in
-  a cuckoo hash table — extra hashing and bucket probes per descent step);
-  **Masstree and ART-OLC carry their concurrency machinery** even single-threaded,
-  so they trail the dedicated ST engines (ART-OLC the closer of the two).
+  a cuckoo hash table — extra hashing and bucket probes per descent step).
+- **`artolc` against `art`**, its single-threaded relative: 1.1–1.2× the time on
+  strings, and 1.8–2.1× on integers. The two are separate implementations, so
+  this is not only the cost of concurrency support.
+- **`masstree` is the slowest engine on sparse integers** (168–169 ns). On `dict`
+  and `paths` it is faster than `artolc`.
 - **Opt level: only `art` profits from `-O3`** (~11% on strings, ~18% on dense
   integers — its node-256 scan and path-compression loops unroll/vectorize), so
   it's built `-O3` like `cuckoo`; at `-O3` it even edges past FT on dense ints
-  (`u64d` 12 vs FT's 17). `masstree` gains a marginal ~3% (also `-O3`).
+  (`u64d` 13 vs FT's 18). `masstree` gains a marginal ~3% (also `-O3`).
   `qp`, `hot`, ART-OLC, **and FT** are flat (<2% across `-O2`/`-O3`/`-flto`,
   measured interleaved 30×) — pointer-chasing radix walks are latency/cache-bound
   and already saturated at `-O2`; FT additionally hand-codes its `popcnt`/`bmi`
   hot path. LTO buys nothing (each engine is effectively a single TU).
-- Median of 3 pinned, node-bound runs, each best-of-`RUNS`; the spread across
-  a cell's three runs has a median of 0.9% (90% of cells under 4.2%; worst
-  15%, `judyl` `u64s`).
-- **The transaction-engine FT costs lookups little**: against the June
+- The spread across a cell's runs has a median of 1.4%, and 90% of the cells are
+  under 12%. The largest is `hot` on `paths` (57%, see above). Next come single
+  slow runs of `judyhs` on `u32d` (28%) and of FT on `u64d` (18%). The two speeds
+  of FT give 9–13%.
+- **The transaction-engine FT costs lookups little** (comparison of
+  9484d87e, not repeated in this rerun): against the June
   `fractal-trie-dev` library (80a7013f) on the same harness, `ft_spec` is
   +1–2% on strings (`dns` 120.5 → 123.2), +4–6% on dense integers (`u32d`
   15.4 → 16.3) and unchanged on sparse integers. Its footprint did grow: RSS
-  350 → 404 MB on `dns`, 162 → 206 MB on `u32d`.
+  350 → 404 MB on `dns`, 162 → 206 MB on `u32d`. edb71fc6 has since
+  reduced it to 360 and 149 MB (see above).
 
 > **Correction (2026-12-14): the `qp` rows.** qp-trie stores the key
 > pointer which the caller passes, not a copy of the key. Until this date,
@@ -229,8 +292,7 @@ Takeaways:
 > The harness now passes each leaf's own copy, with a NUL after it
 > (qp-trie compares keys with `strcmp`). After the timed runs, it checks
 > that every key returns an entry which holds that key, and fails
-> otherwise. The `qp` rows were measured again on 2026-12-14: median of 3,
-> same pinning. The other rows are from the earlier runs. The `-O3` note
+> otherwise. All rows above were measured with the corrected harness. The `-O3` note
 > above includes `qp`. It was measured with the old harness and not run
 > again.
 >
@@ -293,7 +355,7 @@ make bind9     # clone bind9 @ pinned commit, apply overlay, build the benches
 
 The multithreaded trie figures in this README (`load-names`, `bench_scale`,
 `qpmulti_ft`) were measured on 2026-12-28 and 29 with FT at commit edb71fc6 of
-`fractal-trie-dev`. The single-thread tables above are older: they use 9484d87e.
+`fractal-trie-dev`. The single-thread tables above use the same commit.
 `make urcu` builds the tip of the branch. To reproduce the multithreaded
 figures, check that commit out in a tree of its own, and point both the build
 and the run at it:
