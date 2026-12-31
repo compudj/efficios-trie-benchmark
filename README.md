@@ -225,9 +225,25 @@ Takeaways:
 - **edb71fc6 against 9484d87e, the previous version.** `ft_spec` has the same
   speed: within 4% on every dataset, in either direction. `ft_eager` is slower:
   11% on `u32d` (14.3 → 15.9), 6–7% on sparse integers, 2–3% on `u64d`, `dict`
-  and `paths`, and under 1% on `dns`. The cause was not investigated. Both use
-  less memory: the RSS of `ft_spec` went from 405 to 360 MB on `dns`, and from
-  206 to 149 MB on `u32d`.
+  and `paths`, and under 1% on `dns`. Both use less memory: the RSS of `ft_spec`
+  went from 405 to 360 MB on `dns`, and from 206 to 149 MB on `u32d`.
+- **Why `ft_eager` is slower on `u32d`.** In separate runs which counted cycles,
+  a lookup went from about 52 cycles in 9484d87e to 60 in edb71fc6. There are
+  two causes:
+  - About 3 cycles are the price of a correctness fix. A lookup now loads the
+    bitmap words of a node atomically and in order. Before, a lookup which ran
+    during inserts could return the node of another key.
+  - About 5 cycles come from where the compiler places the lookup code in
+    memory. The same source, built with aligned jump targets, takes about 55
+    cycles. This part can change with any change to the code, or with another
+    compiler.
+
+  A later version, 17309c76, also takes about 55 cycles. It removes one test from
+  the lookup, but the gain comes from the new placement of the code. The other
+  lookups of dense integers change by less than 2 cycles, in either direction.
+  The tables above do not include 17309c76.
+
+  The cause of the slowdown on sparse integers is not known.
 - **FT's two validating modes**: `ft_spec` is the better default. It beats
   `ft_eager` on strings (`dns` 125 vs 189) and on sparse integers (`u64s` 34 vs
   48). On dense integers the two are close (`u64d` 17.6 vs 17.9, `u32d` 16.5 vs
